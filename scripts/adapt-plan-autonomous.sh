@@ -67,11 +67,13 @@ fi
 echo "STAGE session: Session $SESSION_ID"
 
 # Build prompt without nested shell heredocs (those break on """ / backticks).
+# prompt_async MUST include agent=… (same as playbooks/tasks/opencode-prompt-async.yml);
+# session create alone does not keep the loop on adapt-plan.
 PROMPT_JSON=$(FAILURE_BUNDLE_PATH="$BUNDLE" AGENT_NAME="$AGENT" python3 - <<'PY'
 import json, os
 bundle = json.load(open(os.environ["FAILURE_BUNDLE_PATH"], encoding="utf-8"))
 agent = os.environ.get("AGENT_NAME", "adapt-plan")
-text = f"""You are {agent} in AUTONOMOUS mode. Do not wait for human approval.
+text = f"""Load skill adapt-plan and execute it in AUTONOMOUS mode. Do not wait for human approval.
 
 Failure bundle:
 ```json
@@ -88,7 +90,10 @@ Execute end-to-end now:
 Clone the project from GitLab using GITLAB_URL + GITLAB_PAT if needed.
 Use python3 /app/scripts/gitlab_api.py for all GitLab I/O. Never ask a question.
 """
-print(json.dumps({"parts": [{"type": "text", "text": text}]}))
+print(json.dumps({
+    "agent": agent,
+    "parts": [{"type": "text", "text": text}],
+}))
 PY
 )
 
