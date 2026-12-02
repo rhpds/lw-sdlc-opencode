@@ -10,6 +10,13 @@ permission:
     "openspec/changes/**": allow
   bash:
     "*": deny
+    "mkdir *": allow
+    "ls *": allow
+    "pwd": allow
+    "cd *": allow
+    "cat *": allow
+    "echo *": allow
+    "printf *": allow
     "git clone*": allow
     "git fetch*": allow
     "git pull*": allow

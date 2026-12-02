@@ -87,8 +87,10 @@ Execute end-to-end now:
 4. Label the issue lightwell-adapt-applied (and lightwell-adapt-plan on create).
 5. If still red after 3 rounds: issue-note findings; do not claim a successful fix MR.
 
-Clone the project from GitLab using GITLAB_URL + GITLAB_PAT if needed.
-Use python3 /app/scripts/gitlab_api.py for all GitLab I/O. Never ask a question.
+Clone with the tenant GitLab host from env GITLAB_URL (NOT gitlab.com). Example:
+  HOST=$(python3 -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["GITLAB_URL"]).netloc)')
+  git clone "https://oauth2:${GITLAB_PAT}@${HOST}/<project_path>.git" /tmp/work
+Prefer gitlab_api.py for all other GitLab I/O. Never ask a question.
 """
 print(json.dumps({
     "agent": agent,
