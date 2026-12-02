@@ -102,13 +102,19 @@ common = (
 
 if mode == "plan":
     text = common + (
-        "MODE=plan (human gate). Do ONLY:\n"
-        "1. issue-create with ## Proposal and ## Tasks (OpenSpec-shaped), "
-        "labels lightwell-adapt-plan, marker from the bundle.\n"
-        "2. issue-note instructing the human:\n"
+        "MODE=plan (human gate). Do ONLY these GitLab API calls — no git clone, "
+        "no mvn, no code edits, no todowrite stall:\n"
+        "1. python3 /app/scripts/gitlab_api.py issue-create "
+        "--path <project_path from bundle> "
+        "--title 'fix(lightwell): adapt for failing checks' "
+        "--description-file /tmp/plan.md "
+        "--labels lightwell-adapt-plan "
+        "--marker <marker from bundle>\n"
+        "   Write /tmp/plan.md first with ## Failure, ## Proposal, ## Tasks.\n"
+        "2. python3 /app/scripts/gitlab_api.py issue-note ... with instructions:\n"
         "   - Comment `/approve-plan` to implement the plan as written.\n"
-        "   - Comment `/tweak-plan <instructions>` to revise the plan then implement.\n"
-        "3. STOP. Do not implement code, do not open a fix MR, do not run mvn verify.\n"
+        "   - Comment `/tweak-plan <instructions>` to revise then implement.\n"
+        "3. STOP immediately after the note. Success = issue exists with the marker.\n"
     )
 elif mode == "tweak":
     text = common + (
@@ -163,6 +169,47 @@ while true; do
   fi
   sleep 5
 done
+
+# For plan mode, require that the issue with the bundle marker exists.
+if [ "$MODE" = "plan" ]; then
+  echo "STAGE verify: checking GitLab issue for plan marker..."
+  VERIFY=$(BUNDLE="$BUNDLE" python3 - <<'PY'
+import json, os, subprocess, sys, urllib.parse, urllib.request
+bundle = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
+marker = bundle.get("marker") or ""
+path = bundle.get("project_path") or ""
+if not marker or not path:
+    print("missing marker/path"); sys.exit(2)
+url = (os.environ.get("GITLAB_URL") or "").rstrip("/")
+tok = os.environ.get("GITLAB_PAT") or os.environ.get("GITLAB_TOKEN") or ""
+if not url or not tok:
+    print("missing GITLAB_URL/PAT"); sys.exit(2)
+enc = urllib.parse.quote(path, safe="")
+req = urllib.request.Request(
+    f"{url}/api/v4/projects/{enc}/issues?state=opened&per_page=50&labels=lightwell-adapt-plan",
+    headers={"PRIVATE-TOKEN": tok},
+)
+import ssl
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
+    issues = json.loads(resp.read().decode())
+for i in issues:
+    body = (i.get("description") or "") + "\n" + (i.get("title") or "")
+    if marker in body:
+        print(str(i.get("iid")))
+        sys.exit(0)
+print("none")
+sys.exit(1)
+PY
+) || true
+  if [ -z "$VERIFY" ] || [ "$VERIFY" = "none" ]; then
+    echo "ERROR: MODE=plan finished but no issue with marker from bundle" >&2
+    exit 6
+  fi
+  echo "STAGE verify: issue !${VERIFY} has plan marker"
+fi
 
 echo "STAGE complete: adapt-plan mode=${MODE} finished"
 exit 0
