@@ -62,14 +62,16 @@ if [ -z "$SESSION_ID" ]; then
 fi
 echo "STAGE session: Session $SESSION_ID"
 
-PROMPT=$(python3 - <<PY
-import json
-bundle=json.load(open("${BUNDLE}"))
-print("""You are adapt-plan in AUTONOMOUS mode. Do not wait for human approval.
+# Build prompt without nested shell heredocs (those break on """ / backticks).
+PROMPT_JSON=$(FAILURE_BUNDLE_PATH="$BUNDLE" AGENT_NAME="$AGENT" python3 - <<'PY'
+import json, os
+bundle = json.load(open(os.environ["FAILURE_BUNDLE_PATH"], encoding="utf-8"))
+agent = os.environ.get("AGENT_NAME", "adapt-plan")
+text = f"""You are {agent} in AUTONOMOUS mode. Do not wait for human approval.
 
 Failure bundle:
 ```json
-""" + json.dumps(bundle, indent=2) + """
+{json.dumps(bundle, indent=2)}
 ```
 
 Execute end-to-end now:
@@ -79,14 +81,14 @@ Execute end-to-end now:
 4. Label the issue lightwell-adapt-applied (and lightwell-adapt-plan on create).
 5. If still red after 3 rounds: issue-note findings; do not claim a successful fix MR.
 
+Clone the project from GitLab using GITLAB_URL + GITLAB_PAT if needed.
 Use python3 /app/scripts/gitlab_api.py for all GitLab I/O. Never ask a question.
-""")
+"""
+print(json.dumps({"parts": [{"type": "text", "text": text}]}))
 PY
 )
 
-# prompt_async body shape used by existing playbooks
-PROMPT_JSON=$(PROMPT_TEXT="$PROMPT" python3 -c 'import json,os; print(json.dumps({"parts":[{"type":"text","text":os.environ["PROMPT_TEXT"]}]}))')
-
+echo "STAGE prompt: posting prompt_async ($(printf '%s' "$PROMPT_JSON" | wc -c) bytes)"
 HTTP=$(curl -sS $AUTH -o /tmp/prompt.out -w '%{http_code}' -X POST \
   "${BASE}/session/${SESSION_ID}/prompt_async" \
   -H 'Content-Type: application/json' \
@@ -97,7 +99,6 @@ if [ "$HTTP" != "204" ] && [ "$HTTP" != "200" ]; then
   exit 4
 fi
 
-# Wait until session idle or timeout
 echo "STAGE agent: waiting for idle (timeout=${TIMEOUT}s)"
 START=$(date +%s)
 while true; do
@@ -107,8 +108,9 @@ while true; do
     exit 5
   fi
   STATUS=$(curl -sf $AUTH "${BASE}/session/status" || echo '{}')
-  BUSY=$(printf '%s' "$STATUS" | python3 -c "import sys,json; d=json.load(sys.stdin); s=d.get('${SESSION_ID}'); print('busy' if s else 'idle')" 2>/dev/null || echo busy)
-  # API omits idle sessions from the map
+  BUSY=$(printf '%s' "$STATUS" | SESSION_ID="$SESSION_ID" python3 -c \
+    'import os,sys,json; d=json.load(sys.stdin); s=d.get(os.environ["SESSION_ID"]); print("busy" if s else "idle")' \
+    2>/dev/null || echo busy)
   if [ "$BUSY" = "idle" ]; then
     echo "STAGE agent: session idle"
     break
