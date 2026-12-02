@@ -2,10 +2,9 @@
 # Ephemeral Agent Sandbox runner for adapt-plan.
 #
 # Modes (ADAPT_PLAN_MODE):
-#   plan   — create/update GitLab issue with Proposal+Tasks; do NOT implement.
-#            Comment how to /approve-plan or /tweak-plan.
-#   apply  — implement the issue plan and open a fix MR (after /approve-plan).
-#   tweak  — revise the plan from COMMENT_BODY, then implement (/tweak-plan).
+#   plan   — deterministic GitLab issue+plan (no LLM). Instruct /approve-plan|/tweak-plan.
+#   apply  — LLM implements the issue plan and opens a fix MR (after /approve-plan).
+#   tweak  — LLM revises from COMMENT_BODY, then implements (/tweak-plan).
 #
 # Env:
 #   FAILURE_BUNDLE_PATH, GITLAB_URL, GITLAB_PAT/GITLAB_TOKEN
@@ -23,6 +22,7 @@ ROOT="${OPENCODE_APP_ROOT:-/app}"
 MODE="${ADAPT_PLAN_MODE:-plan}"
 ISSUE_IID="${ISSUE_IID:-}"
 COMMENT_BODY="${COMMENT_BODY:-}"
+API="${ROOT}/scripts/gitlab_api.py"
 
 if [ ! -f "$BUNDLE" ]; then
   echo "ERROR: missing failure bundle at $BUNDLE" >&2
@@ -45,6 +45,104 @@ export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/tmp}"
 
 cd "$ROOT"
 
+# ---------- MODE=plan: deterministic issue (no LLM) ----------
+if [ "$MODE" = "plan" ]; then
+  echo "STAGE plan: writing issue from failure bundle (deterministic)"
+  PLAN_FILE=$(mktemp)
+  BUNDLE="$BUNDLE" PLAN_FILE="$PLAN_FILE" python3 - <<'PY'
+import json, os
+b = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
+path = b.get("project_path") or ""
+mr = b.get("mr_iid")
+run = b.get("pipeline_run") or ""
+marker = b.get("marker") or f"lightwell-adapt:{path}:{mr}:{run}"
+failing = b.get("failing") or []
+fail_lines = "\n".join(
+    f"- {x.get('check')}: {x.get('status')}" for x in failing
+) or "- (see bundle)"
+body = f"""## Failure
+
+- Project: `{path}`
+- Merge request: !{mr}
+- PipelineRun: `{run}`
+- Failing checks:
+{fail_lines}
+
+<details><summary>Failure bundle</summary>
+
+```json
+{json.dumps(b, indent=2)}
+```
+
+</details>
+
+## Proposal
+
+Adapt application source (not `pom.xml`) so the failing checks pass after the
+dependency bump. Prefer minimal changes under `src/main/` and `src/test/`, and
+document the approach in `REMEDIATION.md`.
+
+## Tasks
+
+- [ ] Inspect failing checks and current source against the bumped dependency
+- [ ] Implement the minimal code/test adaptations (never edit `pom.xml`)
+- [ ] Run `mvn verify` until green
+- [ ] Open a fix MR that `Closes` this issue
+
+<!-- {marker} -->
+"""
+open(os.environ["PLAN_FILE"], "w", encoding="utf-8").write(body)
+print(path)
+print(marker)
+PY
+  # python printed path\nmarker on last two lines — re-read from bundle instead
+  PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project_path"])' "$BUNDLE")
+  MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); print(b.get("marker") or "")' "$BUNDLE")
+
+  CREATE_OUT=$(python3 "$API" issue-create \
+    --path "$PROJECT_PATH" \
+    --title "fix(lightwell): adapt for failing checks" \
+    --description-file "$PLAN_FILE" \
+    --labels lightwell-adapt-plan \
+    --marker "$MARKER" 2>&1) || {
+      echo "$CREATE_OUT" >&2
+      echo "ERROR: issue-create failed" >&2
+      rm -f "$PLAN_FILE"
+      exit 6
+    }
+  echo "$CREATE_OUT"
+  IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("iid") or d.get("id") or "")' 2>/dev/null || true)
+  if [ -z "$IID" ]; then
+    # issue-create may print nested JSON; try iid field anywhere
+    IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"iid\"\s*:\s*(\d+)", sys.stdin.read()); print(m.group(1) if m else "")')
+  fi
+  rm -f "$PLAN_FILE"
+  if [ -z "$IID" ]; then
+    echo "ERROR: could not parse issue iid from issue-create output" >&2
+    exit 6
+  fi
+  NOTE=$(cat <<EOF
+## Next step (human gate)
+
+Comment one of:
+
+- \`/approve-plan\` — implement the Proposal/Tasks as written
+- \`/tweak-plan <instructions>\` — revise the plan, then implement
+
+The adapt-plan agent will not change code until one of those comments is posted.
+EOF
+)
+  NOTE_FILE=$(mktemp)
+  printf '%s' "$NOTE" > "$NOTE_FILE"
+  python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body-file "$NOTE_FILE" \
+    || python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body "$NOTE" \
+    || true
+  rm -f "$NOTE_FILE"
+  echo "STAGE complete: MODE=plan issue !${IID} marker=${MARKER}"
+  exit 0
+fi
+
+# ---------- MODE=apply|tweak: OpenCode agent ----------
 echo "STAGE serve: starting opencode serve (mode=${MODE})..."
 opencode serve --hostname 127.0.0.1 --port 4096 --print-logs --log-level INFO &
 SERVE_PID=$!
@@ -88,7 +186,7 @@ PROMPT_JSON=$(
 import json, os
 bundle = json.load(open(os.environ["FAILURE_BUNDLE_PATH"], encoding="utf-8"))
 agent = os.environ.get("AGENT_NAME", "adapt-plan")
-mode = os.environ.get("ADAPT_PLAN_MODE", "plan")
+mode = os.environ.get("ADAPT_PLAN_MODE", "apply")
 issue_iid = os.environ.get("ISSUE_IID", "").strip()
 comment = os.environ.get("COMMENT_BODY", "")
 
@@ -100,23 +198,7 @@ common = (
     "Failure bundle:\n```json\n" + bundle_txt + "\n```\n"
 )
 
-if mode == "plan":
-    text = common + (
-        "MODE=plan (human gate). Do ONLY these GitLab API calls — no git clone, "
-        "no mvn, no code edits, no todowrite stall:\n"
-        "1. python3 /app/scripts/gitlab_api.py issue-create "
-        "--path <project_path from bundle> "
-        "--title 'fix(lightwell): adapt for failing checks' "
-        "--description-file /tmp/plan.md "
-        "--labels lightwell-adapt-plan "
-        "--marker <marker from bundle>\n"
-        "   Write /tmp/plan.md first with ## Failure, ## Proposal, ## Tasks.\n"
-        "2. python3 /app/scripts/gitlab_api.py issue-note ... with instructions:\n"
-        "   - Comment `/approve-plan` to implement the plan as written.\n"
-        "   - Comment `/tweak-plan <instructions>` to revise then implement.\n"
-        "3. STOP immediately after the note. Success = issue exists with the marker.\n"
-    )
-elif mode == "tweak":
+if mode == "tweak":
     text = common + (
         f"MODE=tweak. Issue iid=#{issue_iid}.\n"
         f"Human tweak comment:\n```\n{comment}\n```\n"
@@ -126,7 +208,7 @@ elif mode == "tweak":
         f"#{issue_iid}; label lightwell-adapt-applied.\n"
         "4. If still red: issue-note findings; do not claim success.\n"
     )
-else:  # apply
+else:
     text = common + (
         f"MODE=apply (/approve-plan). Issue iid=#{issue_iid}.\n"
         "1. Read the issue Proposal/Tasks (do not wait for further approval).\n"
@@ -169,47 +251,6 @@ while true; do
   fi
   sleep 5
 done
-
-# For plan mode, require that the issue with the bundle marker exists.
-if [ "$MODE" = "plan" ]; then
-  echo "STAGE verify: checking GitLab issue for plan marker..."
-  VERIFY=$(BUNDLE="$BUNDLE" python3 - <<'PY'
-import json, os, subprocess, sys, urllib.parse, urllib.request
-bundle = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
-marker = bundle.get("marker") or ""
-path = bundle.get("project_path") or ""
-if not marker or not path:
-    print("missing marker/path"); sys.exit(2)
-url = (os.environ.get("GITLAB_URL") or "").rstrip("/")
-tok = os.environ.get("GITLAB_PAT") or os.environ.get("GITLAB_TOKEN") or ""
-if not url or not tok:
-    print("missing GITLAB_URL/PAT"); sys.exit(2)
-enc = urllib.parse.quote(path, safe="")
-req = urllib.request.Request(
-    f"{url}/api/v4/projects/{enc}/issues?state=opened&per_page=50&labels=lightwell-adapt-plan",
-    headers={"PRIVATE-TOKEN": tok},
-)
-import ssl
-ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode = ssl.CERT_NONE
-with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-    issues = json.loads(resp.read().decode())
-for i in issues:
-    body = (i.get("description") or "") + "\n" + (i.get("title") or "")
-    if marker in body:
-        print(str(i.get("iid")))
-        sys.exit(0)
-print("none")
-sys.exit(1)
-PY
-) || true
-  if [ -z "$VERIFY" ] || [ "$VERIFY" = "none" ]; then
-    echo "ERROR: MODE=plan finished but no issue with marker from bundle" >&2
-    exit 6
-  fi
-  echo "STAGE verify: issue !${VERIFY} has plan marker"
-fi
 
 echo "STAGE complete: adapt-plan mode=${MODE} finished"
 exit 0

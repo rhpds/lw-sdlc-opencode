@@ -8,6 +8,8 @@ permission:
     "src/test/*": allow
     "REMEDIATION.md": allow
     "openspec/changes/**": allow
+    "/tmp/*": allow
+    "tmp/*": allow
   bash:
     "*": deny
     "mkdir *": allow
@@ -17,6 +19,7 @@ permission:
     "cat *": allow
     "echo *": allow
     "printf *": allow
+    "tee *": allow
     "git clone*": allow
     "git fetch*": allow
     "git pull*": allow

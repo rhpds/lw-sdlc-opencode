@@ -51,7 +51,9 @@
           "src/main/*": "allow",
           "src/test/*": "allow",
           "REMEDIATION.md": "allow",
-          "openspec/changes/**": "allow"
+          "openspec/changes/**": "allow",
+          "/tmp/*": "allow",
+          "tmp/*": "allow"
         },
         "bash": {
           "*": "deny",
@@ -62,6 +64,7 @@
           "cat *": "allow",
           "echo *": "allow",
           "printf *": "allow",
+          "tee *": "allow",
           "git clone*": "allow",
           "git fetch*": "allow",
           "git pull*": "allow",
