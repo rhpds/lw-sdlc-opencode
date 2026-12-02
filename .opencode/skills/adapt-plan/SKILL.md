@@ -1,17 +1,18 @@
 ---
 name: adapt-plan
-description: Autonomous failure adapt — GitLab issue+plan+fix MR in one Agent Sandbox session; no accept gate
+description: PR-failure adapt — plan on GitLab issue; apply only after /approve-plan or /tweak-plan
 ---
 
-# Adapt-plan (autonomous)
+# Adapt-plan
 
-One ephemeral Agent Sandbox session per failure. No `lightwell-plan-accepted` wait.
+## Commands on the issue (human)
 
-```bash
-python3 /app/scripts/gitlab_api.py <subcommand> ...
-```
+| Comment | Effect |
+|---------|--------|
+| `/approve-plan` | Implement the current Proposal/Tasks |
+| `/tweak-plan <text>` | Revise the plan from `<text>`, then implement |
 
-## Create issue (exact flags)
+## Create issue (MODE=plan)
 
 ```bash
 python3 /app/scripts/gitlab_api.py issue-create \
@@ -22,7 +23,8 @@ python3 /app/scripts/gitlab_api.py issue-create \
   --marker "lightwell-adapt:<project>:<mr-iid>:<key>"
 ```
 
-`--project-path` is accepted as an alias for `--path`. There is no `issue-upsert` command — use `issue-create --marker` for idempotency.
+Then `issue-note` with the `/approve-plan` and `/tweak-plan` instructions.
+`--project-path` is an alias for `--path`.
 
 ## Marker
 
@@ -30,14 +32,14 @@ python3 /app/scripts/gitlab_api.py issue-create \
 lightwell-adapt:<project-path>:<mr-iid>:<pipeline-run-or-sha>
 ```
 
-## Labels (audit only)
+## Labels
 
 | Label | Meaning |
 |-------|---------|
-| `lightwell-adapt-plan` | Issue opened/updated by adapt-plan |
-| `lightwell-adapt-applied` | Fix MR opened or findings posted |
+| `lightwell-adapt-plan` | Plan issue opened/updated |
+| `lightwell-adapt-applied` | Fix MR opened or findings posted after apply/tweak |
 
-## Branch / MR
+## Branch / MR (apply/tweak)
 
 - Branch: `lightwell/adapt-<issue-iid>-<short>`
 - MR title: `fix(lightwell): adapt for #<iid>`

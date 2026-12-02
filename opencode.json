@@ -40,7 +40,7 @@
     },
     "adapt-plan": {
       "mode": "primary",
-      "description": "Autonomous adapt-plan: issue + plan + fix MR in one ephemeral Sandbox session (no accept gate)",
+      "description": "Failure adapt: MODE=plan opens issue; apply/tweak only after /approve-plan or /tweak-plan",
       "permission": {
         "skill": {
           "*": "deny",
