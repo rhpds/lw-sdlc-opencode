@@ -867,7 +867,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_project_flags(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--path", help="project path_with_namespace")
+        sp.add_argument("--path", "--project-path", dest="path", help="project path_with_namespace")
         sp.add_argument("--project-id", type=int, help="numeric project id")
 
     sp = sub.add_parser("project-get", help="Resolve a GitLab project")
