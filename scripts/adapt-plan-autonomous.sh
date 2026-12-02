@@ -36,10 +36,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Wait for server
+# Wait for server (always bound curls — /session has been observed to hang without --max-time)
+curl_ok() {
+  curl -sf --max-time 3 "$@" >/dev/null 2>&1
+}
 i=0
 while [ "$i" -lt 60 ]; do
-  if curl -sf "${BASE}/session" >/dev/null 2>&1 || curl -sf "${BASE}/" >/dev/null 2>&1; then
+  if curl_ok "${BASE}/global/health" || curl_ok "${BASE}/" || curl_ok "${BASE}/session"; then
+    echo "STAGE serve: ready after ${i}s"
     break
   fi
   i=$((i + 1))
@@ -52,7 +56,7 @@ if [ -n "${OPENCODE_SERVER_USERNAME:-}" ] && [ -n "${OPENCODE_SERVER_PASSWORD:-}
 fi
 
 echo "STAGE session: creating agent=${AGENT}"
-SESSION_JSON=$(curl -sf $AUTH -X POST "${BASE}/session" \
+SESSION_JSON=$(curl -sf --max-time 30 $AUTH -X POST "${BASE}/session" \
   -H 'Content-Type: application/json' \
   -d "{\"agent\":\"${AGENT}\"}" || true)
 SESSION_ID=$(printf '%s' "$SESSION_JSON" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("id") or d.get("sessionID") or "")')
@@ -89,7 +93,7 @@ PY
 )
 
 echo "STAGE prompt: posting prompt_async ($(printf '%s' "$PROMPT_JSON" | wc -c) bytes)"
-HTTP=$(curl -sS $AUTH -o /tmp/prompt.out -w '%{http_code}' -X POST \
+HTTP=$(curl -sS --max-time 60 $AUTH -o /tmp/prompt.out -w '%{http_code}' -X POST \
   "${BASE}/session/${SESSION_ID}/prompt_async" \
   -H 'Content-Type: application/json' \
   -d "$PROMPT_JSON" || true)
@@ -107,7 +111,7 @@ while true; do
     echo "ERROR: adapt-plan timed out after ${TIMEOUT}s" >&2
     exit 5
   fi
-  STATUS=$(curl -sf $AUTH "${BASE}/session/status" || echo '{}')
+  STATUS=$(curl -sf --max-time 10 $AUTH "${BASE}/session/status" || echo '{}')
   BUSY=$(printf '%s' "$STATUS" | SESSION_ID="$SESSION_ID" python3 -c \
     'import os,sys,json; d=json.load(sys.stdin); s=d.get(os.environ["SESSION_ID"]); print("busy" if s else "idle")' \
     2>/dev/null || echo busy)
