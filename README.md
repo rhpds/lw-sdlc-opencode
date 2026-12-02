@@ -21,6 +21,7 @@ Lightwell publishes a remediating Maven package → **Nexus** webhook → **EDA*
 |-------|--------|------|
 | [`impact-analyzer`](.opencode/agents/impact-analyzer.md) | [`dependency-impact-remediation`](.opencode/skills/dependency-impact-remediation/SKILL.md) | Consume `tpa_results`, bump one Maven dep, open `update-artifact-*` MR + agent-handoff JSON |
 | [`mr-verifier`](.opencode/agents/mr-verifier.md) | [`mr-verify-ephemeral`](.opencode/skills/mr-verify-ephemeral/SKILL.md) | Parse handoff, `mvn clean verify` in a sandbox Job, optional ephemeral NS/Route, MR note |
+| [`adapt-plan`](.opencode/agents/adapt-plan.md) | [`adapt-plan`](.opencode/skills/adapt-plan/SKILL.md) | Autonomous PR-failure fix: issue + plan + fix MR in an **ephemeral** Agent Sandbox (`scripts/adapt-plan-autonomous.sh`); does not use long-lived `opencode serve` |
 
 Default rulebook [`rulebooks/sdlc-remediation.yml`](rulebooks/sdlc-remediation.yml) only starts/resumes AO. Worker JTs stay available for AO canvas nodes: `query-tpa.yml`, `trigger-impact-analyzer.yml`, `trigger-mr-verifier.yml`. Pre-AO EDA chain: [`rulebooks/sdlc-remediation-legacy.yml`](rulebooks/sdlc-remediation-legacy.yml).
 

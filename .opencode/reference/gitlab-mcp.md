@@ -21,6 +21,11 @@ Token auth is `PRIVATE-TOKEN` from `GITLAB_PAT` (or `GITLAB_TOKEN`). Official Gi
 | `mr-create --path … --source-branch … --title … --description …` | Open MR |
 | `mr-get --project-id N --mr-iid N` | Fetch MR (description / handoff) |
 | `mr-note --project-id N --mr-iid N --body "…"` | Post MR note |
+| `issue-create --path … --title … --description-file … [--marker …] [--labels …]` | Create issue (idempotent with `--marker`) |
+| `issue-get --path … --issue-iid N` | Fetch issue |
+| `issue-update --path … --issue-iid N …` | Update title/description/state/labels |
+| `issue-note --path … --issue-iid N --body "…"` | Post issue note |
+| `issue-label --path … --issue-iid N --add a,b [--remove c]` | Add/remove labels |
 | `bump-maven-mr --path … --artifact-id g:a --new-version V --impact-text "…"` | **Demo A one-shot**: bump `pom.xml`, branch, MR + handoff JSON |
 
 All successful commands print JSON on stdout (except `file-get` without `--json`).

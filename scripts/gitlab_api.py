@@ -585,6 +585,108 @@ def cmd_mr_note(args: argparse.Namespace) -> None:
     )
 
 
+def _issue_description_file(args: argparse.Namespace) -> str:
+    if getattr(args, "description_file", None):
+        with open(args.description_file, encoding="utf-8") as f:
+            return f.read()
+    return args.description or ""
+
+
+def cmd_issue_create(args: argparse.Namespace) -> None:
+    """Create a project issue. Optional --marker makes create idempotent."""
+    project = resolve_project(args.path, args.project_id)
+    pid = int(project["id"])
+    description = _issue_description_file(args)
+    marker = (args.marker or "").strip()
+    if marker:
+        # Search open issues for the marker (GitLab search is best-effort).
+        q = urllib.parse.urlencode({"state": "opened", "search": marker, "per_page": 50})
+        found = api_or_die("GET", f"/projects/{pid}/issues?{q}")
+        for issue in found or []:
+            body = issue.get("description") or ""
+            if marker in body:
+                out(
+                    {
+                        "id": issue.get("id"),
+                        "iid": issue.get("iid"),
+                        "web_url": issue.get("web_url"),
+                        "created": False,
+                        "idempotent": True,
+                    }
+                )
+                return
+        if marker not in description:
+            description = description.rstrip() + f"\n\n<!-- {marker} -->\n"
+    labels = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
+    body: dict[str, Any] = {
+        "title": args.title,
+        "description": description,
+    }
+    if labels:
+        body["labels"] = ",".join(labels)
+    created = api_or_die("POST", f"/projects/{pid}/issues", body)
+    out(
+        {
+            "id": created.get("id"),
+            "iid": created.get("iid"),
+            "web_url": created.get("web_url"),
+            "created": True,
+            "idempotent": False,
+        }
+    )
+
+
+def cmd_issue_get(args: argparse.Namespace) -> None:
+    project = resolve_project(args.path, args.project_id)
+    pid = int(project["id"])
+    out(api_or_die("GET", f"/projects/{pid}/issues/{args.issue_iid}"))
+
+
+def cmd_issue_update(args: argparse.Namespace) -> None:
+    project = resolve_project(args.path, args.project_id)
+    pid = int(project["id"])
+    body: dict[str, Any] = {}
+    if args.title:
+        body["title"] = args.title
+    if args.description is not None or getattr(args, "description_file", None):
+        body["description"] = _issue_description_file(args)
+    if args.state:
+        body["state_event"] = args.state
+    if args.add_labels:
+        body["add_labels"] = args.add_labels
+    if args.remove_labels:
+        body["remove_labels"] = args.remove_labels
+    if not body:
+        die("nothing to update: pass --title/--description/--state/--add-labels/--remove-labels")
+    out(api_or_die("PUT", f"/projects/{pid}/issues/{args.issue_iid}", body))
+
+
+def cmd_issue_note(args: argparse.Namespace) -> None:
+    project = resolve_project(args.path, args.project_id)
+    pid = int(project["id"])
+    out(
+        api_or_die(
+            "POST",
+            f"/projects/{pid}/issues/{args.issue_iid}/notes",
+            {"body": args.body},
+        )
+    )
+
+
+def cmd_issue_label(args: argparse.Namespace) -> None:
+    """Add and/or remove labels on an issue (thin wrapper over issue-update)."""
+    project = resolve_project(args.path, args.project_id)
+    pid = int(project["id"])
+    body: dict[str, Any] = {}
+    if args.add:
+        body["add_labels"] = args.add
+    if args.remove:
+        body["remove_labels"] = args.remove
+    if not body:
+        die("pass --add and/or --remove")
+    out(api_or_die("PUT", f"/projects/{pid}/issues/{args.issue_iid}", body))
+
+
 def cmd_mr_update(args: argparse.Namespace) -> None:
     """Update MR fields (draft / title / description)."""
     project = resolve_project(args.path, args.project_id)
@@ -830,6 +932,48 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--remove-source-branch", action="store_true")
     sp.add_argument("--merge-when-pipeline-succeeds", action="store_true")
     sp.set_defaults(func=cmd_mr_merge)
+
+    sp = sub.add_parser("issue-create", help="Create a project issue (optional idempotency --marker)")
+    add_project_flags(sp)
+    sp.add_argument("--title", required=True)
+    sp.add_argument("--description", default="")
+    sp.add_argument("--description-file", default=None, help="read description from file")
+    sp.add_argument("--labels", default="", help="comma-separated labels")
+    sp.add_argument(
+        "--marker",
+        default="",
+        help="idempotency string; if found in an open issue body, return that issue",
+    )
+    sp.set_defaults(func=cmd_issue_create)
+
+    sp = sub.add_parser("issue-get", help="Get a project issue")
+    add_project_flags(sp)
+    sp.add_argument("--issue-iid", type=int, required=True)
+    sp.set_defaults(func=cmd_issue_get)
+
+    sp = sub.add_parser("issue-update", help="Update issue title/description/state/labels")
+    add_project_flags(sp)
+    sp.add_argument("--issue-iid", type=int, required=True)
+    sp.add_argument("--title", default="")
+    sp.add_argument("--description", default=None)
+    sp.add_argument("--description-file", default=None)
+    sp.add_argument("--state", default="", choices=["", "close", "reopen"])
+    sp.add_argument("--add-labels", default="")
+    sp.add_argument("--remove-labels", default="")
+    sp.set_defaults(func=cmd_issue_update)
+
+    sp = sub.add_parser("issue-note", help="Post a note on an issue")
+    add_project_flags(sp)
+    sp.add_argument("--issue-iid", type=int, required=True)
+    sp.add_argument("--body", required=True)
+    sp.set_defaults(func=cmd_issue_note)
+
+    sp = sub.add_parser("issue-label", help="Add/remove labels on an issue")
+    add_project_flags(sp)
+    sp.add_argument("--issue-iid", type=int, required=True)
+    sp.add_argument("--add", default="", help="comma-separated labels to add")
+    sp.add_argument("--remove", default="", help="comma-separated labels to remove")
+    sp.set_defaults(func=cmd_issue_label)
 
     sp = sub.add_parser(
         "bump-maven-mr",
