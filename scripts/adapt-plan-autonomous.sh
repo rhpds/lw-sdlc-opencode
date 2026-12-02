@@ -73,25 +73,23 @@ PROMPT_JSON=$(FAILURE_BUNDLE_PATH="$BUNDLE" AGENT_NAME="$AGENT" python3 - <<'PY'
 import json, os
 bundle = json.load(open(os.environ["FAILURE_BUNDLE_PATH"], encoding="utf-8"))
 agent = os.environ.get("AGENT_NAME", "adapt-plan")
-text = f"""Load skill adapt-plan and execute it in AUTONOMOUS mode. Do not wait for human approval.
-
-Failure bundle:
-```json
-{json.dumps(bundle, indent=2)}
-```
-
-Execute end-to-end now:
-1. Create or update a GitLab issue (idempotent --marker from the bundle) with Proposal + Tasks.
-2. Immediately implement the fix (src/main, src/test, REMEDIATION.md only; never pom.xml).
-3. Run mvn verify (max 3 failing rounds). On green: branch lightwell/adapt-<iid>-<short>, open MR with Closes #<iid>.
-4. Label the issue lightwell-adapt-applied (and lightwell-adapt-plan on create).
-5. If still red after 3 rounds: issue-note findings; do not claim a successful fix MR.
-
-Clone with the tenant GitLab host from env GITLAB_URL (NOT gitlab.com). Example:
-  HOST=$(python3 -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ["GITLAB_URL"]).netloc)')
-  git clone "https://oauth2:${GITLAB_PAT}@${HOST}/<project_path>.git" /tmp/work
-Prefer gitlab_api.py for all other GitLab I/O. Never ask a question.
-"""
+# Use concatenation (not an f-string) so shell ${VAR} examples stay literal.
+text = (
+    "Load skill adapt-plan and execute it in AUTONOMOUS mode. Do not wait for human approval.\n\n"
+    "Failure bundle:\n```json\n"
+    + json.dumps(bundle, indent=2)
+    + "\n```\n\n"
+    "Execute end-to-end now:\n"
+    "1. Create or update a GitLab issue (idempotent --marker from the bundle) with Proposal + Tasks.\n"
+    "2. Immediately implement the fix (src/main, src/test, REMEDIATION.md only; never pom.xml).\n"
+    "3. Run mvn verify (max 3 failing rounds). On green: branch lightwell/adapt-<iid>-<short>, open MR with Closes #<iid>.\n"
+    "4. Label the issue lightwell-adapt-applied (and lightwell-adapt-plan on create).\n"
+    "5. If still red after 3 rounds: issue-note findings; do not claim a successful fix MR.\n\n"
+    "Clone with the tenant GitLab host from env GITLAB_URL (NOT gitlab.com). Example:\n"
+    "  HOST=$(python3 -c 'import os,urllib.parse; print(urllib.parse.urlparse(os.environ[\"GITLAB_URL\"]).netloc)')\n"
+    "  git clone \"https://oauth2:${GITLAB_PAT}@${HOST}/<project_path>.git\" /tmp/work\n"
+    "Prefer gitlab_api.py for all other GitLab I/O. Never ask a question.\n"
+)
 print(json.dumps({
     "agent": agent,
     "parts": [{"type": "text", "text": text}],
