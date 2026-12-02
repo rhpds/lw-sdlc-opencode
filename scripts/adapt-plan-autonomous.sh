@@ -92,12 +92,12 @@ document the approach in `REMEDIATION.md`.
 <!-- {marker} -->
 """
 open(os.environ["PLAN_FILE"], "w", encoding="utf-8").write(body)
-print(path)
-print(marker)
+open(os.environ["PLAN_FILE"] + ".meta", "w", encoding="utf-8").write(
+    json.dumps({"path": path, "marker": marker})
+)
 PY
-  # python printed path\nmarker on last two lines — re-read from bundle instead
-  PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["project_path"])' "$BUNDLE")
-  MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); print(b.get("marker") or "")' "$BUNDLE")
+  PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
+  MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
 
   CREATE_OUT=$(python3 "$API" issue-create \
     --path "$PROJECT_PATH" \
@@ -107,37 +107,25 @@ PY
     --marker "$MARKER" 2>&1) || {
       echo "$CREATE_OUT" >&2
       echo "ERROR: issue-create failed" >&2
-      rm -f "$PLAN_FILE"
+      rm -f "$PLAN_FILE" "$PLAN_FILE.meta"
       exit 6
     }
   echo "$CREATE_OUT"
-  IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("iid") or d.get("id") or "")' 2>/dev/null || true)
-  if [ -z "$IID" ]; then
-    # issue-create may print nested JSON; try iid field anywhere
-    IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"iid\"\s*:\s*(\d+)", sys.stdin.read()); print(m.group(1) if m else "")')
-  fi
-  rm -f "$PLAN_FILE"
+  IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"iid\"\s*:\s*(\d+)", sys.stdin.read()); print(m.group(1) if m else "")')
+  rm -f "$PLAN_FILE" "$PLAN_FILE.meta"
   if [ -z "$IID" ]; then
     echo "ERROR: could not parse issue iid from issue-create output" >&2
     exit 6
   fi
-  NOTE=$(cat <<EOF
-## Next step (human gate)
+  NOTE='## Next step (human gate)
 
 Comment one of:
 
-- \`/approve-plan\` — implement the Proposal/Tasks as written
-- \`/tweak-plan <instructions>\` — revise the plan, then implement
+- /approve-plan — implement the Proposal/Tasks as written
+- /tweak-plan <instructions> — revise the plan, then implement
 
-The adapt-plan agent will not change code until one of those comments is posted.
-EOF
-)
-  NOTE_FILE=$(mktemp)
-  printf '%s' "$NOTE" > "$NOTE_FILE"
-  python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body-file "$NOTE_FILE" \
-    || python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body "$NOTE" \
-    || true
-  rm -f "$NOTE_FILE"
+The adapt-plan agent will not change code until one of those comments is posted.'
+  python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body "$NOTE" || true
   echo "STAGE complete: MODE=plan issue !${IID} marker=${MARKER}"
   exit 0
 fi
