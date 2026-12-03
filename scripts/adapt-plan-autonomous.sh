@@ -43,30 +43,139 @@ export XDG_DATA_HOME="${XDG_DATA_HOME:-/tmp}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp}"
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/tmp}"
 
+# Secret mounts are read-only; copy so apply can hydrate/rewrite the bundle.
+WRITABLE_BUNDLE="${HOME}/lightwell-failure-bundle.json"
+cp "$BUNDLE" "$WRITABLE_BUNDLE"
+BUNDLE="$WRITABLE_BUNDLE"
+
 cd "$ROOT"
 
-# ---------- MODE=plan: deterministic issue (no LLM) ----------
+# ---------- MODE=plan: deterministic remIQ-shaped issue (no LLM) ----------
 if [ "$MODE" = "plan" ]; then
-  echo "STAGE plan: writing issue from failure bundle (deterministic)"
+  echo "STAGE plan: writing remIQ-shaped issue from failure bundle (deterministic)"
   PLAN_FILE=$(mktemp)
   BUNDLE="$BUNDLE" PLAN_FILE="$PLAN_FILE" python3 - <<'PY'
-import json, os
+import json, os, datetime as dt
 b = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
 path = b.get("project_path") or ""
 mr = b.get("mr_iid")
 run = b.get("pipeline_run") or ""
 marker = b.get("marker") or f"lightwell-adapt:{path}:{mr}:{run}"
 failing = b.get("failing") or []
-fail_lines = "\n".join(
-    f"- {x.get('check')}: {x.get('status')}" for x in failing
-) or "- (see bundle)"
-body = f"""## Failure
+results = b.get("results") or {}
+test_failures = b.get("test_failures") or []
+when = b.get("generated_at") or dt.datetime.utcnow().isoformat() + "Z"
+fail_checks = ", ".join(
+    f"{x.get('check')} ({x.get('status')})" for x in failing
+) or "(see results)"
+reg = (results.get("regression") or {}).get("details") or ""
+integ = (results.get("integration_tests") or {}).get("details") or ""
+justification = reg or integ or "Automated validation is not green after the Lightwell dependency bump."
+impact = "behavioral_break" if test_failures or (results.get("regression") or {}).get("status") == "failed" else "validation_failed"
 
-- Project: `{path}`
-- Merge request: !{mr}
-- PipelineRun: `{run}`
-- Failing checks:
-{fail_lines}
+def fmt_failure(tf: dict) -> str:
+    cls = tf.get("classname") or "(unknown class)"
+    name = tf.get("name") or "(unknown test)"
+    kind = tf.get("type") or "failure"
+    msg = (tf.get("message") or "").strip() or "(no message)"
+    stack = (tf.get("stacktrace") or "").strip() or "(no stacktrace)"
+    return (
+        f"### `{cls}#{name}` ({kind})\n\n"
+        f"```text\n{msg}\n\n{stack}\n```\n"
+    )
+
+failures_md = "\n".join(fmt_failure(tf) for tf in test_failures) or (
+    "_No surefire/failsafe failure details were attached to the bundle. "
+    "Inspect PipelineRun `run-tests` Failsafe logs._\n"
+)
+
+# Best-effort call sites from stack frames under src/
+sites = []
+for tf in test_failures:
+    for line in (tf.get("stacktrace") or "").splitlines():
+        line = line.strip()
+        if ".java:" not in line:
+            continue
+        if "src/main" not in line and "src/test" not in line and "com.acme" not in line:
+            continue
+        sites.append(line[:200])
+        if len(sites) >= 6:
+            break
+    if len(sites) >= 6:
+        break
+if sites:
+    sites_md = "| Stack frame |\n|---|\n" + "\n".join(f"| `{s}` |" for s in sites)
+else:
+    sites_md = (
+        "_No first-party frames parsed from the stacktrace. After clone, run "
+        "`rgctl discover .` and `rgctl -f json callers <symbol>` to fill this table._"
+    )
+
+body = f"""## remIQ / Lightwell Adapt Plan
+
+**Trigger:** Lightwell remediated dependency validation failure
+**Repository:** `{path}`
+**Merge request:** !{mr}
+**PipelineRun:** `{run}`
+**Analysis date:** {when}
+**Marker:** `{marker}`
+
+---
+
+## Verdict
+
+| Field | Value |
+|---|---|
+| Impact | `{impact}` |
+| Justification | {justification} |
+| Failing checks | {fail_checks} |
+| Exact failing tests | {len(test_failures)} |
+
+---
+
+## Exact test failures
+
+{failures_md}
+
+---
+
+## Affected call sites
+
+Use the rgctl knowledge graph after clone (`rgctl discover .`) to refine sinks and callers. Seed frames from the failure:
+
+{sites_md}
+
+---
+
+## OpenSpec patch plan
+
+**Tasks:**
+
+1. Inspect the exact failing test(s) above against the bumped dependency (use `rgctl discover .` / `rgctl find` / `rgctl callers` when available).
+2. Adapt application code under `src/main/` and tests under `src/test/` only — **never edit `pom.xml`**.
+3. Document the approach in `REMEDIATION.md`.
+4. Run `mvn verify` until green.
+5. Open a fix MR that includes `Closes` this issue.
+
+Human review gate: this plan is **not applied** until a human comments `/approve-plan` or `/tweak-plan …` on this issue.
+
+---
+
+## Verification commands
+
+```bash
+rgctl discover .
+mvn -B verify
+```
+
+---
+
+## Ready to execute?
+
+Comment on **this issue**:
+
+- `/approve-plan` — implement the plan (agent comments on the issue + Renovate MR, then opens a fix MR)
+- `/tweak-plan <instructions>` — revise the plan, then implement
 
 <details><summary>Failure bundle</summary>
 
@@ -76,24 +185,11 @@ body = f"""## Failure
 
 </details>
 
-## Proposal
-
-Adapt application source (not `pom.xml`) so the failing checks pass after the
-dependency bump. Prefer minimal changes under `src/main/` and `src/test/`, and
-document the approach in `REMEDIATION.md`.
-
-## Tasks
-
-- [ ] Inspect failing checks and current source against the bumped dependency
-- [ ] Implement the minimal code/test adaptations (never edit `pom.xml`)
-- [ ] Run `mvn verify` until green
-- [ ] Open a fix MR that `Closes` this issue
-
 <!-- {marker} -->
 """
 open(os.environ["PLAN_FILE"], "w", encoding="utf-8").write(body)
 open(os.environ["PLAN_FILE"] + ".meta", "w", encoding="utf-8").write(
-    json.dumps({"path": path, "marker": marker})
+    json.dumps({"path": path, "marker": marker, "mr_iid": mr})
 )
 PY
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
@@ -101,9 +197,9 @@ PY
 
   CREATE_OUT=$(python3 "$API" issue-create \
     --path "$PROJECT_PATH" \
-    --title "fix(lightwell): adapt for failing checks" \
+    --title "remIQ / Lightwell: adapt plan for failing checks" \
     --description-file "$PLAN_FILE" \
-    --labels lightwell-adapt-plan \
+    --labels lightwell-adapt-plan,remiq \
     --marker "$MARKER" 2>&1) || {
       echo "$CREATE_OUT" >&2
       echo "ERROR: issue-create failed" >&2
@@ -119,20 +215,190 @@ PY
   fi
   NOTE='## Next step (human gate)
 
+**Not making a fix yet.** This issue is the remIQ plan only.
+
 Comment one of:
 
-- /approve-plan — implement the Proposal/Tasks as written
-- /tweak-plan <instructions> — revise the plan, then implement
+- `/approve-plan` — implement the OpenSpec patch plan as written
+- `/tweak-plan <instructions>` — revise the plan, then implement
 
-The adapt-plan agent will not change code until one of those comments is posted.'
-  python3 "$API" issue-note --path "$PROJECT_PATH" --iid "$IID" --body "$NOTE" || true
+On accept the agent comments here **and** on the Renovate MR that it is now making the fix, then posts status again when the fix MR is ready (or with findings if it cannot finish).'
+  python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$IID" --body "$NOTE" || true
   echo "STAGE complete: MODE=plan issue !${IID} marker=${MARKER}"
   exit 0
 fi
 
-# ---------- MODE=apply|tweak: OpenCode agent ----------
-echo "STAGE serve: starting opencode serve (mode=${MODE})..."
-opencode serve --hostname 127.0.0.1 --port 4096 --print-logs --log-level INFO &
+# ---------- MODE=apply|tweak: hydrate bundle from issue, announce, then agent ----------
+echo "STAGE hydrate: enrich skinny note-hook bundle from issue description"
+BUNDLE="$BUNDLE" ISSUE_IID="$ISSUE_IID" API="$API" python3 - <<'PY'
+import json, os, re, subprocess, sys
+
+bundle_path = os.environ["BUNDLE"]
+api = os.environ.get("API") or "scripts/gitlab_api.py"
+iid = (os.environ.get("ISSUE_IID") or "").strip()
+b = json.load(open(bundle_path, encoding="utf-8"))
+path = (b.get("project_path") or "").strip()
+desc = ""
+if path and iid:
+    try:
+        out = subprocess.check_output(
+            [sys.executable, api, "issue-get", "--path", path, "--issue-iid", str(iid)],
+            text=True,
+        )
+        desc = json.loads(out).get("description") or ""
+    except Exception as exc:
+        print(f"WARN: issue-get failed: {exc}", file=sys.stderr)
+
+# Prefer the Failure bundle JSON embedded by MODE=plan.
+embedded = None
+if desc:
+    m = re.search(
+        r"<details><summary>Failure bundle</summary>\s*```json\s*(\{.*?\})\s*```\s*</details>",
+        desc,
+        re.S,
+    )
+    if m:
+        try:
+            embedded = json.loads(m.group(1))
+        except Exception as exc:
+            print(f"WARN: embedded failure bundle parse failed: {exc}", file=sys.stderr)
+
+if isinstance(embedded, dict):
+    # Note-hook stub wins only for issue_iid; keep rich plan fields from embed.
+    merged = dict(embedded)
+    merged["issue_iid"] = int(iid) if iid.isdigit() else embedded.get("issue_iid")
+    if b.get("project_path"):
+        merged["project_path"] = b["project_path"]
+    b = merged
+    print(
+        "STAGE hydrate: merged embedded failure bundle "
+        f"(test_failures={len(b.get('test_failures') or [])}, mr_iid={b.get('mr_iid')})"
+    )
+else:
+    print("STAGE hydrate: no embedded failure bundle; using note-hook stub")
+
+# Recover Renovate MR from issue text when still missing.
+try:
+    mr = int(b.get("mr_iid") or 0)
+except Exception:
+    mr = 0
+if not mr and desc:
+    m = re.search(r"Merge request:\s*!?(\d+)", desc, re.I)
+    if not m:
+        m = re.search(r"\*\*Merge request:\*\*\s*!(\d+)", desc)
+    if m:
+        mr = int(m.group(1))
+        b["mr_iid"] = mr
+        print(f"STAGE hydrate: recovered mr_iid={mr} from issue description")
+
+open(bundle_path, "w", encoding="utf-8").write(json.dumps(b))
+meta = {
+    "project_path": (b.get("project_path") or "").strip(),
+    "mr_iid": int(b.get("mr_iid") or 0),
+}
+open(bundle_path + ".meta", "w", encoding="utf-8").write(json.dumps(meta))
+PY
+PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["project_path"])' "$BUNDLE")
+MR_IID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["mr_iid"])' "$BUNDLE")
+rm -f "${BUNDLE}.meta"
+echo "STAGE announce: project=${PROJECT_PATH} mr=!${MR_IID} issue=#${ISSUE_IID:-}"
+START_BODY="## remIQ apply started
+
+\`/approve-plan\` (or tweak) accepted — the adapt-plan agent is **now making the fix** (\`MODE=${MODE}\`).
+
+- Adapting \`src/main\` / \`src/test\` / \`REMEDIATION.md\` only (never \`pom.xml\`)
+- Using rgctl knowledge graph (\`rgctl discover .\`)
+- Will comment again here (and on the Renovate MR) with status once the fix MR is ready — or with findings if it cannot finish
+
+Issue: #\`${ISSUE_IID:-unknown}\` · Renovate MR: !\`${MR_IID}\`"
+if [ -n "$PROJECT_PATH" ] && [ -n "$ISSUE_IID" ]; then
+  python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$ISSUE_IID" --body "$START_BODY" || true
+fi
+if [ -n "$PROJECT_PATH" ] && [ "$MR_IID" != "0" ]; then
+  python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID" --body "$START_BODY" || true
+fi
+
+# Deterministic prep: clone + rgctl before the LLM so apply is not stuck on
+# "load skills then idle". Agent then edits the prepared worktree.
+WORK_DIR="${HOME}/work"
+echo "STAGE prep: clone ${PROJECT_PATH} into ${WORK_DIR}"
+GITLAB_URL="${GITLAB_URL:-}"
+GITLAB_PAT="${GITLAB_PAT:-${GITLAB_TOKEN:-}}"
+if [ -z "$PROJECT_PATH" ] || [ -z "$GITLAB_URL" ] || [ -z "$GITLAB_PAT" ]; then
+  echo "ERROR: PROJECT_PATH/GITLAB_URL/GITLAB_PAT required for apply clone" >&2
+  exit 7
+fi
+rm -rf "$WORK_DIR"
+mkdir -p "$WORK_DIR"
+CLONE_URL=$(GITLAB_URL="$GITLAB_URL" GITLAB_PAT="$GITLAB_PAT" PROJECT_PATH="$PROJECT_PATH" python3 - <<'PY'
+import os
+from urllib.parse import quote, urlparse, urlunparse
+base = os.environ["GITLAB_URL"].rstrip("/")
+pat = os.environ["GITLAB_PAT"]
+path = os.environ["PROJECT_PATH"].strip("/")
+parsed = urlparse(base)
+netloc = f"oauth2:{quote(pat, safe='')}@{parsed.hostname}"
+if parsed.port:
+    netloc += f":{parsed.port}"
+print(urlunparse((parsed.scheme, netloc, "/" + path + ".git", "", "", "")))
+PY
+)
+GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false clone --depth 50 "$CLONE_URL" "$WORK_DIR"
+# Prefer Renovate MR head when known so the agent adapts the bumped tree.
+if [ "$MR_IID" != "0" ]; then
+  echo "STAGE prep: fetch merge-request/${MR_IID} head"
+  (
+    cd "$WORK_DIR"
+    GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID}/head:mr-${MR_IID}" || true
+    git checkout "mr-${MR_IID}" 2>/dev/null || git checkout -B "mr-${MR_IID}" "FETCH_HEAD" 2>/dev/null || true
+  )
+fi
+echo "STAGE prep: rgctl discover ."
+(
+  cd "$WORK_DIR"
+  if command -v rgctl >/dev/null 2>&1; then
+    rgctl discover . || echo "WARN: rgctl discover failed (continuing)" >&2
+    rgctl --version || true
+  else
+    echo "WARN: rgctl not on PATH" >&2
+  fi
+)
+# Maven local repo + optional Nexus mirror (rhlw artifacts).
+mkdir -p /tmp/.m2/repository
+if [ -n "${MAVEN_MIRROR_URL:-}" ]; then
+  echo "STAGE prep: writing Maven settings mirror ${MAVEN_MIRROR_URL}"
+  cat > /tmp/.m2/settings.xml <<EOF
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <localRepository>/tmp/.m2/repository</localRepository>
+  <mirrors>
+    <mirror>
+      <id>lightwell-nexus</id>
+      <name>Tenant Nexus maven-public</name>
+      <url>${MAVEN_MIRROR_URL}</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
+EOF
+fi
+if command -v java >/dev/null 2>&1 && command -v mvn >/dev/null 2>&1; then
+  echo "STAGE prep: java=$(java -version 2>&1 | head -1) mvn=$(mvn -version 2>/dev/null | head -1)"
+else
+  echo "WARN: java/mvn missing from image PATH" >&2
+fi
+export ADAPT_WORK_DIR="$WORK_DIR"
+
+echo "STAGE serve: starting opencode serve in ${WORK_DIR} (mode=${MODE})..."
+# Serve from the clone so edit permissions (src/main/*, src/test/*) resolve.
+ln -sfn /app/opencode.json "${WORK_DIR}/opencode.json"
+ln -sfn /app/.opencode "${WORK_DIR}/.opencode"
+ln -sfn /app/scripts "${WORK_DIR}/.lightwell-scripts"
+(
+  cd "$WORK_DIR"
+  opencode serve --hostname 127.0.0.1 --port 4096 --print-logs --log-level INFO
+) &
 SERVE_PID=$!
 cleanup() {
   kill "$SERVE_PID" 2>/dev/null || true
@@ -170,42 +436,58 @@ echo "STAGE session: Session $SESSION_ID"
 
 PROMPT_JSON=$(
   FAILURE_BUNDLE_PATH="$BUNDLE" AGENT_NAME="$AGENT" ADAPT_PLAN_MODE="$MODE" \
-  ISSUE_IID="$ISSUE_IID" COMMENT_BODY="$COMMENT_BODY" python3 - <<'PY'
+  ISSUE_IID="$ISSUE_IID" COMMENT_BODY="$COMMENT_BODY" MR_IID="$MR_IID" \
+  PROJECT_PATH="$PROJECT_PATH" ADAPT_WORK_DIR="$WORK_DIR" python3 - <<'PY'
 import json, os
 bundle = json.load(open(os.environ["FAILURE_BUNDLE_PATH"], encoding="utf-8"))
 agent = os.environ.get("AGENT_NAME", "adapt-plan")
 mode = os.environ.get("ADAPT_PLAN_MODE", "apply")
 issue_iid = os.environ.get("ISSUE_IID", "").strip()
+mr_iid = os.environ.get("MR_IID", "0").strip() or "0"
+project_path = os.environ.get("PROJECT_PATH", "").strip()
+work_dir = os.environ.get("ADAPT_WORK_DIR", "/tmp/work").strip() or "/tmp/work"
 comment = os.environ.get("COMMENT_BODY", "")
 
 bundle_txt = json.dumps(bundle, indent=2)
 common = (
-    "Load skill adapt-plan. Never ask a question. Never edit pom.xml.\n"
-    "Clone with tenant GITLAB_URL host (NOT gitlab.com).\n"
-    "Use python3 /app/scripts/gitlab_api.py for GitLab I/O.\n\n"
+    "Load skill adapt-plan (optionally remediation-orchestrate / vuln-remediate-dep).\n"
+    "Never ask a question. Never edit pom.xml. Do not stop after loading skills.\n"
+    f"Working tree is ALREADY cloned at `{work_dir}` and `rgctl discover .` was run.\n"
+    f"cd {work_dir} immediately. Use `rgctl -f json find|callers|blast-radius` as needed.\n"
+    "Use python3 /app/scripts/gitlab_api.py for GitLab I/O "
+    "(issue-note / mr-note / mr-create / issue-get). "
+    "For notes, write the markdown to a file and pass --body-file (avoid shell backticks).\n"
+    "You MUST edit sources under src/main and/or src/test, run `mvn -B verify` "
+    "(Java/Maven are on PATH; settings may mirror tenant Nexus via /tmp/.m2/settings.xml), "
+    "open a fix MR, and post status notes. Do not end the turn with only a plan.\n\n"
+    f"project_path={project_path} renovate_mr_iid={mr_iid} work_dir={work_dir}\n\n"
     "Failure bundle:\n```json\n" + bundle_txt + "\n```\n"
+)
+
+status_done = (
+    "On success: open fix MR with Closes "
+    f"#{issue_iid}; label lightwell-adapt-applied; "
+    "issue-note AND mr-note (Renovate MR if known) with status: fix MR URL, "
+    "what changed, and `mvn verify` result.\n"
+    "On failure after retries: issue-note + mr-note with findings; do not claim success.\n"
 )
 
 if mode == "tweak":
     text = common + (
         f"MODE=tweak. Issue iid=#{issue_iid}.\n"
         f"Human tweak comment:\n```\n{comment}\n```\n"
-        "1. Update the issue description (Proposal/Tasks) per the tweak.\n"
-        "2. Immediately implement under src/main, src/test, REMEDIATION.md.\n"
-        "3. mvn verify (max 3 failing rounds). On green: branch + MR with Closes "
-        f"#{issue_iid}; label lightwell-adapt-applied. Use gitlab_api.py mr-create "
-        "so the Dev Spaces factory link is included.\n"
-        "4. If still red: issue-note findings; do not claim success.\n"
+        "1. Update the issue description (remIQ sections / OpenSpec tasks) per the tweak.\n"
+        "2. Implement under src/main, src/test, REMEDIATION.md.\n"
+        "3. mvn verify (max 3 failing rounds).\n"
+        + status_done
     )
 else:
     text = common + (
         f"MODE=apply (/approve-plan). Issue iid=#{issue_iid}.\n"
-        "1. Read the issue Proposal/Tasks (do not wait for further approval).\n"
+        "1. Read the issue OpenSpec patch plan (do not wait for further approval).\n"
         "2. Implement under src/main, src/test, REMEDIATION.md.\n"
-        "3. mvn verify (max 3 failing rounds). On green: branch + MR with Closes "
-        f"#{issue_iid}; label lightwell-adapt-applied. Use gitlab_api.py mr-create "
-        "so the Dev Spaces factory link is included.\n"
-        "4. If still red: issue-note findings; do not claim success.\n"
+        "3. mvn verify (max 3 failing rounds).\n"
+        + status_done
     )
 
 print(json.dumps({"agent": agent, "parts": [{"type": "text", "text": text}]}))
@@ -225,19 +507,88 @@ fi
 
 echo "STAGE agent: waiting for idle (timeout=${TIMEOUT}s)"
 START=$(date +%s)
+SEEN_BUSY=0
+IDLE_STREAK=0
+# /session/status often flickers idle between LLM steps. Require a sustained
+# idle streak after we have observed busy at least once.
+# apply/tweak needs a longer streak than plan (plan does not use this waiter).
+if [ "$MODE" = "plan" ]; then
+  NEED_IDLE=2
+else
+  NEED_IDLE=12
+fi
 while true; do
   NOW=$(date +%s)
-  if [ $((NOW - START)) -ge "$TIMEOUT" ]; then
+  ELAPSED=$((NOW - START))
+  if [ "$ELAPSED" -ge "$TIMEOUT" ]; then
     echo "ERROR: adapt-plan timed out after ${TIMEOUT}s" >&2
     exit 5
   fi
   STATUS=$(curl -sf --max-time 10 $AUTH "${BASE}/session/status" || echo '{}')
   BUSY=$(printf '%s' "$STATUS" | SESSION_ID="$SESSION_ID" python3 -c \
-    'import os,sys,json; d=json.load(sys.stdin); s=d.get(os.environ["SESSION_ID"]); print("busy" if s else "idle")' \
+    'import os,sys,json
+d=json.load(sys.stdin)
+sid=os.environ["SESSION_ID"]
+s=d.get(sid)
+if s is None and isinstance(d, dict):
+    sessions=d.get("sessions") if isinstance(d.get("sessions"), dict) else None
+    if sessions is not None:
+        s=sessions.get(sid)
+    elif isinstance(d.get("data"), dict):
+        s=d["data"].get(sid)
+print("busy" if s else "idle")' \
     2>/dev/null || echo busy)
-  if [ "$BUSY" = "idle" ]; then
-    echo "STAGE agent: session idle"
-    break
+  if [ "$BUSY" = "busy" ]; then
+    if [ "$SEEN_BUSY" -eq 0 ]; then
+      echo "STAGE agent: session busy"
+    fi
+    SEEN_BUSY=1
+    IDLE_STREAK=0
+  elif [ "$SEEN_BUSY" -eq 1 ]; then
+    IDLE_STREAK=$((IDLE_STREAK + 1))
+    if [ "$IDLE_STREAK" -eq 1 ] || [ $((IDLE_STREAK % 3)) -eq 0 ]; then
+      echo "STAGE agent: idle streak ${IDLE_STREAK}/${NEED_IDLE}"
+    fi
+    if [ "$IDLE_STREAK" -ge "$NEED_IDLE" ]; then
+      # One nudge if the agent idled without leaving a status note / branch work.
+      if [ "${NUDGED:-0}" -eq 0 ] && [ "$MODE" != "plan" ]; then
+        NUDGED=1
+        echo "STAGE agent: idle streak met — checking for progress before finish"
+        PROGRESS=$(cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null && git status --porcelain 2>/dev/null | head -5 || true)
+        if [ -z "$PROGRESS" ]; then
+          echo "STAGE agent: no working-tree changes yet — nudging once"
+          NUDGE_JSON=$(ISSUE_IID="$ISSUE_IID" MR_IID="$MR_IID" WORK_DIR="${ADAPT_WORK_DIR:-/tmp/work}" python3 - <<'PY'
+import json, os
+iid=os.environ.get("ISSUE_IID","")
+mr=os.environ.get("MR_IID","0")
+wd=os.environ.get("WORK_DIR","/tmp/work")
+text=(
+  f"Continue MODE=apply. You stopped early. cd {wd} now. "
+  "Inspect the Exact test failures (SwiftMessageParserIT nesting). "
+  "Edit src/main and/or src/test (never pom.xml), run mvn verify, "
+  f"open a fix MR with Closes #{iid}, then issue-note + mr-note (!{mr}) with status. "
+  "Do not stop until those notes are posted."
+)
+print(json.dumps({"parts":[{"type":"text","text":text}]}))
+PY
+)
+          curl -sS --max-time 60 $AUTH -o /tmp/nudge.out -w '%{http_code}' -X POST \
+            "${BASE}/session/${SESSION_ID}/prompt_async" \
+            -H 'Content-Type: application/json' \
+            -d "$NUDGE_JSON" || true
+          IDLE_STREAK=0
+          SEEN_BUSY=0
+          sleep 5
+          continue
+        fi
+      fi
+      echo "STAGE agent: session idle"
+      break
+    fi
+  elif [ "$ELAPSED" -lt 30 ]; then
+    :
+  else
+    echo "WARN: session never reported busy after ${ELAPSED}s; continuing to wait" >&2
   fi
   sleep 5
 done

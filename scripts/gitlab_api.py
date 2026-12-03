@@ -632,7 +632,7 @@ def cmd_mr_note(args: argparse.Namespace) -> None:
         api_or_die(
             "POST",
             f"/projects/{pid}/merge_requests/{args.mr_iid}/notes",
-            {"body": args.body},
+            {"body": _note_body(args)},
         )
     )
 
@@ -713,6 +713,17 @@ def cmd_issue_update(args: argparse.Namespace) -> None:
     out(api_or_die("PUT", f"/projects/{pid}/issues/{args.issue_iid}", body))
 
 
+def _note_body(args: argparse.Namespace) -> str:
+    path = getattr(args, "body_file", None)
+    if path:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    body = getattr(args, "body", None)
+    if body is None:
+        die("pass --body or --body-file")
+    return body
+
+
 def cmd_issue_note(args: argparse.Namespace) -> None:
     project = resolve_project(args.path, args.project_id)
     pid = int(project["id"])
@@ -720,7 +731,7 @@ def cmd_issue_note(args: argparse.Namespace) -> None:
         api_or_die(
             "POST",
             f"/projects/{pid}/issues/{args.issue_iid}/notes",
-            {"body": args.body},
+            {"body": _note_body(args)},
         )
     )
 
@@ -969,7 +980,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("mr-note", help="Post a note on a merge request")
     add_project_flags(sp)
     sp.add_argument("--mr-iid", type=int, required=True)
-    sp.add_argument("--body", required=True)
+    sp.add_argument("--body", default=None)
+    sp.add_argument("--body-file", default=None, help="read note body from file (preferred)")
     sp.set_defaults(func=cmd_mr_note)
 
     sp = sub.add_parser("mr-update", help="Update MR fields (draft, title, description)")
@@ -1019,7 +1031,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("issue-note", help="Post a note on an issue")
     add_project_flags(sp)
     sp.add_argument("--issue-iid", type=int, required=True)
-    sp.add_argument("--body", required=True)
+    sp.add_argument("--body", default=None)
+    sp.add_argument("--body-file", default=None, help="read note body from file (preferred)")
     sp.set_defaults(func=cmd_issue_note)
 
     sp = sub.add_parser("issue-label", help="Add/remove labels on an issue")
