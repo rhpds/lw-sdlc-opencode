@@ -193,7 +193,8 @@ if mode == "tweak":
         "1. Update the issue description (Proposal/Tasks) per the tweak.\n"
         "2. Immediately implement under src/main, src/test, REMEDIATION.md.\n"
         "3. mvn verify (max 3 failing rounds). On green: branch + MR with Closes "
-        f"#{issue_iid}; label lightwell-adapt-applied.\n"
+        f"#{issue_iid}; label lightwell-adapt-applied. Use gitlab_api.py mr-create "
+        "so the Dev Spaces factory link is included.\n"
         "4. If still red: issue-note findings; do not claim success.\n"
     )
 else:
@@ -202,7 +203,8 @@ else:
         "1. Read the issue Proposal/Tasks (do not wait for further approval).\n"
         "2. Implement under src/main, src/test, REMEDIATION.md.\n"
         "3. mvn verify (max 3 failing rounds). On green: branch + MR with Closes "
-        f"#{issue_iid}; label lightwell-adapt-applied.\n"
+        f"#{issue_iid}; label lightwell-adapt-applied. Use gitlab_api.py mr-create "
+        "so the Dev Spaces factory link is included.\n"
         "4. If still red: issue-note findings; do not claim success.\n"
     )
 

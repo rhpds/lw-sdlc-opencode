@@ -8,6 +8,7 @@ Env:
   GITLAB_PAT   — preferred token (PRIVATE-TOKEN)
   GITLAB_TOKEN — alias for GITLAB_PAT
   GITLAB_USERNAME / GITLAB_PASSWORD — optional; used only if no PAT (session login)
+  DEVSPACES_FACTORY_BASE — optional; when set, MR bodies get an Open in Dev Spaces link
 
 Examples:
   python3 /app/scripts/gitlab_api.py project-get --path lightwell/lw-demo-help-app-GUID
@@ -38,6 +39,51 @@ def env_url() -> str:
     if not url:
         die("GITLAB_URL is required")
     return url
+
+
+def factory_url(project_path: str, source_branch: str = "") -> str:
+    """Open the pre-warmed Acme Dev Spaces workspace (ADR-077).
+
+    Che CDE URL for DW in user-{guid}-devspaces.
+    """
+    base = (os.environ.get("DEVSPACES_FACTORY_BASE") or "").rstrip("/")
+    name = (os.environ.get("DEVSPACES_WORKSPACE_NAME") or "acme-labs").strip() or "acme-labs"
+    ns = (os.environ.get("DEVSPACES_NS") or "").strip()
+    guid = ""
+    if ns.startswith("user-") and ns.endswith("-devspaces"):
+        guid = ns[len("user-") : -len("-devspaces")]
+    elif ns.startswith("devspaces-") and len(ns) > 10:
+        guid = ns[len("devspaces-") :]
+    if not guid:
+        group = (project_path or "").strip("/").split("/")[0]
+        if group.startswith("acme-") and len(group) > 5:
+            guid = group[5:]
+    if not base or not guid or not name:
+        return ""
+    # Che Code port — bare /user/.../<ws>/ does not open the IDE.
+    return f"{base}/user-{guid}/{name}/3100/"
+
+
+def append_devspaces_factory(description: str, project_path: str, source_branch: str) -> str:
+    """Append an Open in Dev Spaces section when missing."""
+    url = factory_url(project_path, source_branch)
+    if not url:
+        return description
+    if "## Open in Dev Spaces" in (description or ""):
+        return description
+    app = (project_path or "").strip("/").split("/")[-1] or "benefits-mgmt-app"
+    branch = (source_branch or "").strip() or "main"
+    block = (
+        "\n\n## Open in Dev Spaces\n\n"
+        f"[Open the pre-warmed Acme workspace]({url})\n\n"
+        "Workspace already has all three Acme apps on `main` (Java/Maven + OpenCode).\n\n"
+        "After it opens, checkout this MR branch:\n\n"
+        "```bash\n"
+        f"cd /projects/{app} && git fetch origin && git checkout {branch}\n"
+        "```\n"
+    )
+    return (description or "").rstrip() + block
+
 
 
 def env_token() -> str:
@@ -483,7 +529,9 @@ def build_mr_description(
         f"```json\n{handoff_json}\n```",
         "",
     ]
-    return "\n".join(parts)
+    body = "\n".join(parts)
+    branch = str(handoff.get("source_branch") or handoff.get("branch") or "")
+    return append_devspaces_factory(body, gitlab_path, branch)
 
 
 def replace_marked_block(text: str, start: str, end: str, replacement: str) -> str:
@@ -556,11 +604,15 @@ def cmd_mr_validation(args: argparse.Namespace) -> None:
 def cmd_mr_create(args: argparse.Namespace) -> None:
     project = resolve_project(args.path, args.project_id)
     pid = project["id"]
+    path = project.get("path_with_namespace") or args.path or ""
+    description = append_devspaces_factory(
+        args.description or "", path, args.source_branch
+    )
     body = {
         "source_branch": args.source_branch,
         "target_branch": args.target_branch,
         "title": args.title,
-        "description": args.description or "",
+        "description": description,
         "remove_source_branch": False,
         "draft": bool(getattr(args, "draft", False)),
     }
@@ -826,7 +878,9 @@ def cmd_bump_maven_mr(args: argparse.Namespace) -> None:
                 transitive_count=args.transitive_count,
             )
 
-        description = _describe(handoff)
+        handoff["source_branch"] = branch
+        handoff["branch"] = branch
+        description = append_devspaces_factory(_describe(handoff), path_with_ns, branch)
         mr = api_or_die(
             "POST",
             f"/projects/{pid}/merge_requests",
@@ -840,7 +894,7 @@ def cmd_bump_maven_mr(args: argparse.Namespace) -> None:
         )
         iid = int(mr["iid"])
         handoff["merge_request_iid"] = iid
-        description = _describe(handoff)
+        description = append_devspaces_factory(_describe(handoff), path_with_ns, branch)
         mr = api_or_die(
             "PUT",
             f"/projects/{pid}/merge_requests/{iid}",

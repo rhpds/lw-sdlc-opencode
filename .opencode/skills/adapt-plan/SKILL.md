@@ -44,3 +44,13 @@ lightwell-adapt:<project-path>:<mr-iid>:<pipeline-run-or-sha>
 - Branch: `lightwell/adapt-<issue-iid>-<short>`
 - MR title: `fix(lightwell): adapt for #<iid>`
 - Description must include `Closes #<iid>`
+- Prefer `python3 /app/scripts/gitlab_api.py mr-create …` so the
+  **Open in Dev Spaces** factory link is appended automatically when
+  `DEVSPACES_FACTORY_BASE` is set. If you create the MR another way,
+  add:
+
+  ```markdown
+  ## Open in Dev Spaces
+
+  [Open this branch in OpenShift Dev Spaces]({FACTORY_BASE}/#{GITLAB_URL}/{project_path}/-/tree/{source_branch})
+  ```
