@@ -261,7 +261,7 @@ Human review gate: this plan is **not applied** until a human comments `/approve
 ## Verification commands
 
 ```bash
-rgctl discover .
+rgctl discover . --full
 rgctl update
 # when OSV is present:
 rgctl -f json vuln analyze --osv .rgctl/osv/<advisory>.json --strict-reachability

@@ -135,12 +135,16 @@ if pom.is_file() and not dep.get("artifact"):
         print(f"STAGE plan: dependency from pom → {dep.get('group')}:{dep.get('artifact')}:{dep.get('version')}")
 PY
 
-    if [ -d "$WORK_DIR" ]; then
-      echo "STAGE plan: rgctl discover ."
+    if [ -d "$WORK_DIR/.git" ] || [ -d "$WORK_DIR" ]; then
+      echo "STAGE plan: rgctl discover . --full"
       (
         cd "$WORK_DIR"
+        # Sandbox UID may not own the clone; rgctl --full touches git metadata.
+        git config --global --add safe.directory "$WORK_DIR" 2>/dev/null || true
+        git config --global --add safe.directory '*' 2>/dev/null || true
         if command -v rgctl >/dev/null 2>&1; then
-          rgctl discover . || echo "WARN: rgctl discover failed" >&2
+          # --full: staged pipeline (snapshot → CFG/Universe/harmonic/taint → semantic)
+          rgctl discover . --full || echo "WARN: rgctl discover --full failed" >&2
         else
           echo "WARN: rgctl not on PATH" >&2
         fi
@@ -400,7 +404,7 @@ START_BODY="## remIQ apply started
 \`/approve-plan\` (or tweak) accepted — the adapt-plan agent is **now making the fix** (\`MODE=${MODE}\`).
 
 - Adapting \`src/main\` / \`src/test\` / \`REMEDIATION.md\` only (never \`pom.xml\`)
-- Using rgctl knowledge graph (\`rgctl discover .\`)
+- Using rgctl knowledge graph (\`rgctl discover . --full\`)
 - Pushing commits onto Renovate MR !\`${MR_IID}\` (one MR — no second merge request)
 - Will comment again here and on that MR with status when done
 
@@ -455,11 +459,13 @@ if [ "$MR_IID" != "0" ]; then
     git checkout "mr-${MR_IID}" 2>/dev/null || git checkout -B "mr-${MR_IID}" "FETCH_HEAD" 2>/dev/null || true
   )
 fi
-echo "STAGE prep: rgctl discover ."
+echo "STAGE prep: rgctl discover . --full"
 (
   cd "$WORK_DIR"
+  git config --global --add safe.directory "$WORK_DIR" 2>/dev/null || true
+  git config --global --add safe.directory '*' 2>/dev/null || true
   if command -v rgctl >/dev/null 2>&1; then
-    rgctl discover . || echo "WARN: rgctl discover failed (continuing)" >&2
+    rgctl discover . --full || echo "WARN: rgctl discover --full failed (continuing)" >&2
     rgctl --version || true
   else
     echo "WARN: rgctl not on PATH" >&2
@@ -554,7 +560,7 @@ bundle_txt = json.dumps(bundle, indent=2)
 common = (
     "Load skill adapt-plan (optionally remediation-orchestrate / vuln-remediate-dep).\n"
     "Never ask a question. Never edit pom.xml. Do not stop after loading skills.\n"
-    f"Working tree is ALREADY cloned at `{work_dir}` and `rgctl discover .` was run.\n"
+    f"Working tree is ALREADY cloned at `{work_dir}` and `rgctl discover . --full` was run.\n"
     f"cd {work_dir} immediately. Use `rgctl -f json find|callers|blast-radius` as needed.\n"
     "Use python3 /app/scripts/gitlab_api.py for GitLab I/O "
     "(issue-note / mr-note / issue-get / issue-label). "

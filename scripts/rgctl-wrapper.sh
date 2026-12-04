@@ -30,7 +30,7 @@ for arg in "$@"; do
   esac
 
   case "$arg" in
-    --strict-reachability|--offline|--with-dep-stubs|--with-cfg|--with-taint|--summary|--with-alias|--help|--version|-h|-V)
+    --strict-reachability|--offline|--with-dep-stubs|--with-cfg|--with-taint|--summary|--with-alias|--full|--write-json-graph|--with-universe|--with-security|--help|--version|-h|-V)
       continue
       ;;
     --*=*)
