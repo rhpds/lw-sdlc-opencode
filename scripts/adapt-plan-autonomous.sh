@@ -681,18 +681,34 @@ PY
 )
 GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false clone --depth 50 "$CLONE_URL" "$WORK_DIR"
 # Prefer Renovate MR head when known so the agent adapts the bumped tree.
+# Critical: local branch name MUST match GitLab source_branch. Checking out
+# a synthetic `mr-${IID}` made `git push origin HEAD` publish an orphan
+# remote branch while Renovate MR stayed unchanged (ADR-088 follow-up).
+MR_SOURCE_BRANCH=""
 if [ "$MR_IID" != "0" ]; then
-  echo "STAGE prep: fetch merge-request/${MR_IID} head"
+  MR_SOURCE_BRANCH=$(
+    PROJECT_PATH="$PROJECT_PATH" MR_IID="$MR_IID" python3 "$API" mr-get \
+      --path "$PROJECT_PATH" --mr-iid "$MR_IID" 2>/dev/null \
+      | python3 -c 'import sys,json; print((json.load(sys.stdin).get("source_branch") or "").strip())' \
+      || true
+  )
+  echo "STAGE prep: fetch merge-request/${MR_IID} head (source_branch=${MR_SOURCE_BRANCH:-unknown})"
   (
     cd "$WORK_DIR"
-    GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID}/head:mr-${MR_IID}" || true
-    git checkout "mr-${MR_IID}" 2>/dev/null || git checkout -B "mr-${MR_IID}" "FETCH_HEAD" 2>/dev/null || true
+    GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID}/head" || true
+    if [ -n "$MR_SOURCE_BRANCH" ]; then
+      git checkout -B "$MR_SOURCE_BRANCH" FETCH_HEAD
+    else
+      # Fallback only — push target will still prefer API source_branch when set later.
+      git checkout -B "mr-${MR_IID}" FETCH_HEAD
+    fi
   )
 fi
+export MR_SOURCE_BRANCH
 # ADR-088: progress for apply = commits ahead of this SHA, not worktree dirt.
 PRE_APPLY_HEAD="$(cd "$WORK_DIR" && git rev-parse HEAD 2>/dev/null || true)"
 export PRE_APPLY_HEAD
-echo "STAGE prep: pre-apply HEAD ${PRE_APPLY_HEAD:-unknown}"
+echo "STAGE prep: pre-apply HEAD ${PRE_APPLY_HEAD:-unknown} branch=$(cd "$WORK_DIR" && git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
 echo "STAGE prep: rgctl discover . --full"
 (
   cd "$WORK_DIR"
@@ -807,7 +823,8 @@ common = (
     f"(renovate_mr_iid={mr_iid}). Do NOT create a second merge request with mr-create.\n"
     "You MUST edit sources under src/main and/or src/test, run `mvn -B verify` "
     "(Java/Maven are on PATH; settings may mirror tenant Nexus via /tmp/.m2/settings.xml), "
-    "git add/commit/push to the checked-out MR branch, and post status notes.\n\n"
+    "git add/commit, then `git push origin HEAD` (local branch already matches the "
+    "Renovate source branch — never push to a synthetic mr-N name), and post status notes.\n\n"
     f"project_path={project_path} renovate_mr_iid={mr_iid} work_dir={work_dir}\n\n"
     "Failure bundle:\n```json\n" + bundle_txt + "\n```\n"
 )
@@ -827,7 +844,7 @@ if mode == "tweak":
         "1. Update the issue description (remIQ sections / OpenSpec tasks) per the tweak.\n"
         "2. Implement under src/main, src/test, REMEDIATION.md on the MR branch.\n"
         "3. mvn verify (max 3 failing rounds).\n"
-        "4. git commit + git push origin HEAD (same Renovate branch).\n"
+        "4. git commit + git push origin HEAD (checked-out Renovate source branch).\n"
         + status_done
     )
 else:
@@ -836,7 +853,7 @@ else:
         "1. Read the issue OpenSpec patch plan (do not wait for further approval).\n"
         "2. Implement under src/main, src/test, REMEDIATION.md on the MR branch.\n"
         "3. mvn verify (max 3 failing rounds).\n"
-        "4. git commit + git push origin HEAD (same Renovate branch — one MR).\n"
+        "4. git commit + git push origin HEAD (checked-out Renovate source branch — one MR).\n"
         + status_done
     )
 
@@ -963,17 +980,33 @@ if [ "$MODE" != "plan" ]; then
     echo "ERROR: agent idled without pushing adapts onto Renovate MR !${MR_IID}" >&2
     exit 8
   fi
-  # Best-effort: ensure local commits are on the remote MR branch.
+  # Push to the GitLab MR source_branch (not a synthetic mr-${IID} name).
   (
     cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null || exit 0
-    BR="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    if [ -n "$BR" ] && [ "$BR" != "HEAD" ]; then
-      echo "STAGE finish: git push origin HEAD:${BR}"
-      GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false push origin "HEAD:${BR}" \
-        || echo "WARN: git push failed — agent may already have pushed" >&2
+    PUSH_REF="${MR_SOURCE_BRANCH:-}"
+    if [ -z "$PUSH_REF" ] || [ "$PUSH_REF" = "HEAD" ]; then
+      PUSH_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
     fi
-  )
-  echo "STAGE complete: adapt-plan mode=${MODE} finished (commits_ahead=${FINAL_AHEAD})"
+    if [ -z "$PUSH_REF" ] || [ "$PUSH_REF" = "HEAD" ]; then
+      echo "ERROR: cannot determine MR source branch for push" >&2
+      exit 9
+    fi
+    if [[ "$PUSH_REF" == mr-* ]]; then
+      echo "ERROR: refusing to push to synthetic branch ${PUSH_REF} (not the Renovate MR source)" >&2
+      exit 9
+    fi
+    echo "STAGE finish: git push origin HEAD:${PUSH_REF}"
+    GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false push origin "HEAD:${PUSH_REF}" \
+      || { echo "ERROR: git push to ${PUSH_REF} failed" >&2; exit 9; }
+    REMOTE_SHA=$(GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false ls-remote origin "refs/heads/${PUSH_REF}" | awk '{print $1}')
+    LOCAL_SHA=$(git rev-parse HEAD)
+    if [ -z "$REMOTE_SHA" ] || [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
+      echo "ERROR: remote ${PUSH_REF}=${REMOTE_SHA:-missing} != local ${LOCAL_SHA}" >&2
+      exit 9
+    fi
+    echo "STAGE finish: verified origin/${PUSH_REF}=${LOCAL_SHA}"
+  ) || exit $?
+  echo "STAGE complete: adapt-plan mode=${MODE} finished (commits_ahead=${FINAL_AHEAD} source_branch=${MR_SOURCE_BRANCH:-})"
   exit 0
 fi
 
