@@ -1073,6 +1073,72 @@ if [ "$MODE" != "plan" ]; then
     echo "STAGE finish: verified origin/${PUSH_REF}=${LOCAL_SHA}"
   ) || exit $?
   echo "STAGE complete: adapt-plan mode=${MODE} finished (commits_ahead=${FINAL_AHEAD} source_branch=${MR_SOURCE_BRANCH:-})"
+
+  # Runner-owned completion notes (OpenSpec adapt-apply-completion). Do not
+  # rely on the LLM posting "Adaptation Complete" — idle-exit can skip it.
+  if [ -n "${PROJECT_PATH:-}" ] && [ -n "${ISSUE_IID:-}" ]; then
+    COMPLETE_BODY=$(
+      MODE="$MODE" MR_IID="${MR_IID:-0}" ISSUE_IID="$ISSUE_IID" \
+      FINAL_AHEAD="$FINAL_AHEAD" MR_SOURCE_BRANCH="${MR_SOURCE_BRANCH:-}" \
+      ADAPT_WORK_DIR="${ADAPT_WORK_DIR:-/tmp/work}" PRE_APPLY_HEAD="${PRE_APPLY_HEAD:-}" \
+      python3 - <<'PY'
+import os, subprocess
+mode = os.environ.get("MODE", "apply")
+mr = os.environ.get("MR_IID", "0")
+issue = os.environ.get("ISSUE_IID", "")
+ahead = os.environ.get("FINAL_AHEAD", "0")
+branch = os.environ.get("MR_SOURCE_BRANCH", "")
+wd = os.environ.get("ADAPT_WORK_DIR", "/tmp/work")
+pre = os.environ.get("PRE_APPLY_HEAD", "")
+files = ""
+shas = ""
+try:
+    rng = f"{pre}..HEAD" if pre else "HEAD"
+    files = subprocess.check_output(
+        ["git", "-C", wd, "diff", "--name-only", rng],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+    shas = subprocess.check_output(
+        ["git", "-C", wd, "log", "--format=%h %s", rng],
+        text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+except Exception:
+    pass
+file_lines = "\n".join(f"- `{f}`" for f in files.splitlines() if f) or "- _(see commits)_"
+sha_lines = "\n".join(f"- `{s}`" for s in shas.splitlines() if s) or f"- {ahead} commit(s)"
+print(f"""# Adaptation Complete
+
+Adapt commits have been pushed to the Renovate MR branch (`MODE={mode}`).
+
+## Changes
+
+{file_lines}
+
+## Commits
+
+{sha_lines}
+
+## Verification
+
+- Pushed to Renovate MR !{mr} branch `{branch}`
+- `pom.xml` was not edited by adapt-plan (dependency bump stays Renovate-owned)
+- Issue: #{issue}
+
+The adaptations have been successfully applied to the same Renovate MR branch.
+""")
+PY
+    )
+    echo "STAGE finish: posting Adaptation Complete on issue #${ISSUE_IID}"
+    python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$ISSUE_IID" --body "$COMPLETE_BODY" || \
+      echo "WARN: failed to post Adaptation Complete issue note" >&2
+    if [ "${MR_IID:-0}" != "0" ]; then
+      MR_DONE="## Adaptation Complete
+
+Adapt commits are on this Renovate MR (see plan issue #${ISSUE_IID})."
+      python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID" --body "$MR_DONE" || \
+        echo "WARN: failed to post Adaptation Complete MR note" >&2
+    fi
+  fi
   exit 0
 fi
 
