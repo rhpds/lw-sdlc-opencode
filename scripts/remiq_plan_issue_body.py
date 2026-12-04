@@ -881,19 +881,6 @@ Human review gate: this plan is **not applied** until a human comments `/approve
 
 ---
 
-## Verification commands
-
-```bash
-rgctl discover . --full
-rgctl update
-# when OSV is present:
-rgctl -f json vuln analyze --osv .rgctl/osv/<advisory>.json --strict-reachability
-rgctl -f json review paths --synthetic-head worktree --max-symbols 25
-mvn -B verify
-```
-
----
-
 ## Ready to execute?
 
 Approve **only on this issue** (the Renovate MR only links here):
