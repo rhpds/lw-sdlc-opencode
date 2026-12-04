@@ -33,6 +33,7 @@ report. **Never edit `pom.xml`.** Apply only changes `src/main`, `src/test`,
 | Failing checks | `{failing_checks}` |
 | Exact failing tests | `{failing_test_count}` |
 | Phases reached | `{phases}` |
+| Threat model | [threat-model.json](…) (`rgctl vuln threat-model` on main) |
 
 > CI failed after the Renovate bump. remIQ deep-look for this plan runs on **main**.
 

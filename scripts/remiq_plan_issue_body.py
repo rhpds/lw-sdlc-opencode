@@ -431,6 +431,12 @@ def main() -> int:
         default="",
         help="write OpenVEX JSON here (default: <out>.openvex.json)",
     )
+    ap.add_argument(
+        "--threat-model-link",
+        default="",
+        help="GitLab markdown or URL for the attached rgctl threat-model.json "
+        "(shown under the Verdict table)",
+    )
     args = ap.parse_args()
 
     b = _load(args.bundle)
@@ -762,6 +768,18 @@ def main() -> int:
     osv_path = meta.get("osv_path") or ""
     baseline = b.get("_plan_baseline") or (mr_report.get("baseline") if mr_report else "") or "main"
 
+    threat_link = (args.threat_model_link or "").strip()
+    if threat_link:
+        # project-upload returns markdown like [threat-model.json](/uploads/...)
+        link_md = threat_link if threat_link.startswith("[") else f"[threat-model.json]({threat_link})"
+        threat_model_row = (
+            f"| Threat model | {link_md} (`rgctl vuln threat-model` on main) |"
+        )
+    else:
+        threat_model_row = (
+            "| Threat model | _not generated_ |"
+        )
+
     body = f"""## remIQ / Lightwell Adapt Plan
 
 **Trigger:** Lightwell remediated dependency validation failure (deep-look)  
@@ -787,6 +805,7 @@ def main() -> int:
 | Failing checks | {fail_checks} |
 | Exact failing tests | {len(test_failures)} |
 | Phases reached | `{analyze.get('phases') or triage.get('phases') or 'n/a'}` |
+{threat_model_row}
 
 > CI failed after the Renovate bump. remIQ deep-look for this plan runs on **main** (vulnerable tree) so taint / boundaries reflect real reachability. **pom.xml stays Renovate-owned.**
 

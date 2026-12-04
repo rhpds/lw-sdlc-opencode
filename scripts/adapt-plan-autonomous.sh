@@ -239,6 +239,24 @@ PY
         LABEL="plan-main" \
         sh "$ROOT/scripts/remiq_deep_look.sh" || echo "WARN: main deep-look failed" >&2
 
+      # Threat model on main (same tree as deep-look / OpenVEX baseline).
+      THREAT_MODEL_JSON="${ANALYSIS_MAIN}/threat-model.json"
+      echo "STAGE plan: rgctl vuln threat-model (main) → ${THREAT_MODEL_JSON}"
+      (
+        cd "$WORK_DIR"
+        if command -v rgctl >/dev/null 2>&1; then
+          rgctl -f json vuln threat-model --offline -o "$THREAT_MODEL_JSON" \
+            || rgctl -f json vuln threat-model --offline > "$THREAT_MODEL_JSON" \
+            || echo "WARN: threat-model failed" >&2
+        else
+          echo "WARN: rgctl not on PATH — skip threat-model" >&2
+        fi
+      )
+      if [ -s "$THREAT_MODEL_JSON" ]; then
+        cp "$THREAT_MODEL_JSON" "${ANALYSIS_DIR}/threat-model.json" 2>/dev/null || true
+        echo "STAGE plan: threat-model ready ($(wc -c < "$THREAT_MODEL_JSON" | tr -d ' ') bytes)"
+      fi
+
       if [ -d "$WORK_DIR/.git" ] && [ "$MR_IID_PLAN" != "0" ]; then
         echo "STAGE plan: checkout MR !${MR_IID_PLAN} for already-fixed report"
         (
@@ -441,6 +459,31 @@ PY
 
   PLAN_FILE=$(mktemp)
   OPENVEX_FILE="${PLAN_FILE}.openvex.json"
+  # Resolve project path early so we can upload the threat-model and link it in Verdict.
+  PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("project_path") or "")' "$BUNDLE")
+  THREAT_MODEL_LINK=""
+  THREAT_MODEL_NAMED=""
+  THREAT_SRC="${ANALYSIS_DIR}/threat-model.json"
+  if [ ! -s "$THREAT_SRC" ] && [ -s "${ANALYSIS_MAIN}/threat-model.json" ]; then
+    THREAT_SRC="${ANALYSIS_MAIN}/threat-model.json"
+  fi
+  if [ -s "$THREAT_SRC" ] && [ -n "$PROJECT_PATH" ]; then
+    THREAT_MODEL_NAMED="${HOME}/remiq-analysis/threat-model.json"
+    mkdir -p "$(dirname "$THREAT_MODEL_NAMED")"
+    cp "$THREAT_SRC" "$THREAT_MODEL_NAMED"
+    echo "STAGE plan: uploading threat-model.json for Verdict link"
+    THREAT_MODEL_LINK=$(
+      python3 "$API" project-upload --path "$PROJECT_PATH" --file "$THREAT_MODEL_NAMED" 2>/dev/null \
+        | python3 -c 'import sys,json; d=json.load(sys.stdin); print((d.get("markdown") or d.get("url") or "").strip())' \
+        || true
+    )
+    if [ -n "$THREAT_MODEL_LINK" ]; then
+      echo "STAGE plan: threat-model link ready"
+    else
+      echo "WARN: threat-model upload returned no markdown link" >&2
+    fi
+  fi
+
   python3 "$ROOT/scripts/remiq_plan_issue_body.py" \
     --bundle "$BUNDLE" \
     --meta "$META_OUT" \
@@ -450,7 +493,8 @@ PY
     --blast "$ANALYSIS_DIR/blast.json" \
     --mr-report "${MR_REPORT:-$ANALYSIS_DIR/mr-report.json}" \
     --out "$PLAN_FILE" \
-    --openvex-out "$OPENVEX_FILE"
+    --openvex-out "$OPENVEX_FILE" \
+    --threat-model-link "$THREAT_MODEL_LINK"
   # remiq_plan_issue_body writes PLAN_FILE.meta + OpenVEX JSON
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
   MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
@@ -462,10 +506,13 @@ PY
     OPENVEX_NAMED="${HOME}/remiq-analysis/openvex.json"
     mkdir -p "$(dirname "$OPENVEX_NAMED")"
     cp "$OPENVEX_FILE" "$OPENVEX_NAMED"
-    ATTACH_ARGS=(--attach "$OPENVEX_NAMED")
+    ATTACH_ARGS+=(--attach "$OPENVEX_NAMED")
     echo "STAGE plan: OpenVEX document ready ($(wc -c < "$OPENVEX_NAMED" | tr -d ' ') bytes)"
   else
     echo "WARN: OpenVEX file missing after plan body build" >&2
+  fi
+  if [ -n "$THREAT_MODEL_NAMED" ] && [ -s "$THREAT_MODEL_NAMED" ]; then
+    ATTACH_ARGS+=(--attach "$THREAT_MODEL_NAMED")
   fi
 
   CREATE_OUT=$(python3 "$API" issue-create \
