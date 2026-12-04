@@ -2,7 +2,8 @@
 # Ephemeral Agent Sandbox runner for adapt-plan.
 #
 # Modes (ADAPT_PLAN_MODE):
-#   plan   — deterministic GitLab issue+plan (no LLM). Instruct /approve-plan|/tweak-plan.
+#   plan   — deep-look: clone MR, fetch OSV from TPA, rgctl classify/blast/taint,
+#            remIQ-shaped GitLab issue (no code changes / no pom edits).
 #   apply  — LLM implements the issue plan on the Renovate MR branch (after /approve-plan).
 #   tweak  — LLM revises from COMMENT_BODY, then implements on that same MR (/tweak-plan).
 #
@@ -12,6 +13,7 @@
 #   ISSUE_IID (required for apply/tweak)
 #   COMMENT_BODY (optional; tweak instructions)
 #   ADAPT_PLAN_TIMEOUT_SEC (default 1800)
+#   TPA_URL, TPA_CLIENT_ID, TPA_CLIENT_SECRET, KC_TOKEN_URL (optional; OSV + communities)
 set -eu
 
 BUNDLE="${FAILURE_BUNDLE_PATH:-/workspace/lightwell-failure-bundle.json}"
@@ -61,148 +63,159 @@ BUNDLE="$WRITABLE_BUNDLE"
 
 cd "$ROOT"
 
-# ---------- MODE=plan: deterministic remIQ-shaped issue (no LLM) ----------
+# ---------- MODE=plan: remIQ deep-look (OSV/TPA + rgctl), then issue ----------
 if [ "$MODE" = "plan" ]; then
-  echo "STAGE plan: writing remIQ-shaped issue from failure bundle (deterministic)"
-  PLAN_FILE=$(mktemp)
-  BUNDLE="$BUNDLE" PLAN_FILE="$PLAN_FILE" python3 - <<'PY'
-import json, os, datetime as dt
-b = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
-path = b.get("project_path") or ""
-mr = b.get("mr_iid")
-run = b.get("pipeline_run") or ""
-marker = b.get("marker") or f"lightwell-adapt:{path}:{mr}:{run}"
-failing = b.get("failing") or []
-results = b.get("results") or {}
-test_failures = b.get("test_failures") or []
-when = b.get("generated_at") or dt.datetime.utcnow().isoformat() + "Z"
-fail_checks = ", ".join(
-    f"{x.get('check')} ({x.get('status')})" for x in failing
-) or "(see results)"
-reg = (results.get("regression") or {}).get("details") or ""
-integ = (results.get("integration_tests") or {}).get("details") or ""
-justification = reg or integ or "Automated validation is not green after the Lightwell dependency bump."
-impact = "behavioral_break" if test_failures or (results.get("regression") or {}).get("status") == "failed" else "validation_failed"
+  echo "STAGE plan: remIQ deep-look (clone → TPA OSV → rgctl classify/blast/taint → issue)"
+  PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("project_path") or "")' "$BUNDLE")
+  MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("mr_iid") or 0)' "$BUNDLE")
+  MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1],encoding="utf-8")); print(b.get("marker") or "")' "$BUNDLE")
+  GITLAB_URL="${GITLAB_URL:-}"
+  GITLAB_PAT="${GITLAB_PAT:-${GITLAB_TOKEN:-}}"
+  WORK_DIR="${HOME}/work"
+  ANALYSIS_DIR="${HOME}/remiq-analysis"
+  mkdir -p "$ANALYSIS_DIR"
+  OSV_OUT="${ANALYSIS_DIR}/advisory.json"
+  META_OUT="${ANALYSIS_DIR}/tpa-meta.json"
+  : > "$ANALYSIS_DIR/analyze.json"
+  : > "$ANALYSIS_DIR/triage.json"
+  : > "$ANALYSIS_DIR/deps.json"
+  : > "$ANALYSIS_DIR/blast.json"
+  echo '{}' > "$META_OUT"
 
-def fmt_failure(tf: dict) -> str:
-    cls = tf.get("classname") or "(unknown class)"
-    name = tf.get("name") or "(unknown test)"
-    kind = tf.get("type") or "failure"
-    msg = (tf.get("message") or "").strip() or "(no message)"
-    stack = (tf.get("stacktrace") or "").strip() or "(no stacktrace)"
-    return (
-        f"### `{cls}#{name}` ({kind})\n\n"
-        f"```text\n{msg}\n\n{stack}\n```\n"
-    )
-
-failures_md = "\n".join(fmt_failure(tf) for tf in test_failures) or (
-    "_No surefire/failsafe failure details were attached to the bundle. "
-    "Inspect PipelineRun `run-tests` Failsafe logs._\n"
-)
-
-# Best-effort call sites from stack frames under src/
-sites = []
-for tf in test_failures:
-    for line in (tf.get("stacktrace") or "").splitlines():
-        line = line.strip()
-        if ".java:" not in line:
-            continue
-        if "src/main" not in line and "src/test" not in line and "com.acme" not in line:
-            continue
-        sites.append(line[:200])
-        if len(sites) >= 6:
-            break
-    if len(sites) >= 6:
-        break
-if sites:
-    sites_md = "| Stack frame |\n|---|\n" + "\n".join(f"| `{s}` |" for s in sites)
-else:
-    sites_md = (
-        "_No first-party frames parsed from the stacktrace. After clone, run "
-        "`rgctl discover .` and `rgctl -f json callers <symbol>` to fill this table._"
-    )
-
-body = f"""## remIQ / Lightwell Adapt Plan
-
-**Trigger:** Lightwell remediated dependency validation failure
-**Repository:** `{path}`
-**Merge request:** !{mr}
-**PipelineRun:** `{run}`
-**Analysis date:** {when}
-**Marker:** `{marker}`
-
----
-
-## Verdict
-
-| Field | Value |
-|---|---|
-| Impact | `{impact}` |
-| Justification | {justification} |
-| Failing checks | {fail_checks} |
-| Exact failing tests | {len(test_failures)} |
-
----
-
-## Exact test failures
-
-{failures_md}
-
----
-
-## Affected call sites
-
-Use the rgctl knowledge graph after clone (`rgctl discover .`) to refine sinks and callers. Seed frames from the failure:
-
-{sites_md}
-
----
-
-## OpenSpec patch plan
-
-**Tasks:**
-
-1. Inspect the exact failing test(s) above against the bumped dependency (use `rgctl discover .` / `rgctl find` / `rgctl callers` when available).
-2. Adapt application code under `src/main/` and tests under `src/test/` only — **never edit `pom.xml`**.
-3. Document the approach in `REMEDIATION.md`.
-4. Run `mvn verify` until green.
-5. Push adapt commits onto Renovate MR !{mr} (one MR — do **not** open a second MR).
-
-Human review gate: this plan is **not applied** until a human comments `/approve-plan` or `/tweak-plan …` **on this issue** (not on the MR).
-
----
-
-## Verification commands
-
-```bash
-rgctl discover .
-mvn -B verify
-```
-
----
-
-## Ready to execute?
-
-Approve **only on this issue** (the Renovate MR only links here):
-
-- `/approve-plan` — implement on MR !{mr} (agent comments here + on the MR, then pushes adapt commits to that branch)
-- `/tweak-plan <instructions>` — revise the plan, then implement on the same MR
-
-<details><summary>Failure bundle</summary>
-
-```json
-{json.dumps(b, indent=2)}
-```
-
-</details>
-
-<!-- {marker} -->
-"""
-open(os.environ["PLAN_FILE"], "w", encoding="utf-8").write(body)
-open(os.environ["PLAN_FILE"] + ".meta", "w", encoding="utf-8").write(
-    json.dumps({"path": path, "marker": marker, "mr_iid": mr})
-)
+  if [ -n "$PROJECT_PATH" ] && [ -n "$GITLAB_URL" ] && [ -n "$GITLAB_PAT" ]; then
+    echo "STAGE plan: clone ${PROJECT_PATH} (MR !${MR_IID_PLAN})"
+    rm -rf "$WORK_DIR"
+    mkdir -p "$WORK_DIR"
+    CLONE_URL=$(GITLAB_URL="$GITLAB_URL" GITLAB_PAT="$GITLAB_PAT" PROJECT_PATH="$PROJECT_PATH" python3 - <<'PY'
+import os
+from urllib.parse import quote, urlparse, urlunparse
+base = os.environ["GITLAB_URL"].rstrip("/")
+pat = os.environ["GITLAB_PAT"]
+path = os.environ["PROJECT_PATH"].strip("/")
+parsed = urlparse(base)
+netloc = f"oauth2:{quote(pat, safe='')}@{parsed.hostname}"
+if parsed.port:
+    netloc += f":{parsed.port}"
+print(urlunparse((parsed.scheme, netloc, "/" + path + ".git", "", "", "")))
 PY
+)
+    GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false clone --depth 50 "$CLONE_URL" "$WORK_DIR" || \
+      echo "WARN: clone failed; continuing with bundle-only plan" >&2
+    if [ -d "$WORK_DIR/.git" ] && [ "$MR_IID_PLAN" != "0" ]; then
+      (
+        cd "$WORK_DIR"
+        GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID_PLAN}/head:mr-${MR_IID_PLAN}" || true
+        git checkout "mr-${MR_IID_PLAN}" 2>/dev/null || git checkout -B "mr-${MR_IID_PLAN}" "FETCH_HEAD" 2>/dev/null || true
+      )
+    fi
+    # Enrich bundle dependency from pom if missing
+    BUNDLE="$BUNDLE" WORK_DIR="$WORK_DIR" python3 - <<'PY' || true
+import json, os, re, pathlib
+bpath = os.environ["BUNDLE"]
+b = json.load(open(bpath, encoding="utf-8"))
+dep = b.get("dependency") or {}
+pom = pathlib.Path(os.environ["WORK_DIR"]) / "pom.xml"
+if pom.is_file() and not dep.get("artifact"):
+    text = pom.read_text(encoding="utf-8", errors="replace")
+    # Prefer org.json if present (ADR-073 junction); else first non-plugin dependency.
+    for m in re.finditer(
+        r"<dependency>\s*<groupId>([^<]+)</groupId>\s*<artifactId>([^<]+)</artifactId>\s*<version>([^<]+)</version>",
+        text,
+        re.S,
+    ):
+        g, a, v = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        if "plugin" in g:
+            continue
+        dep = {"group": g, "artifact": a, "version": v, "previous": dep.get("previous") or ""}
+        if a == "json" and "json" in g:
+            break
+    if dep.get("artifact"):
+        b["dependency"] = dep
+        json.dump(b, open(bpath, "w", encoding="utf-8"), indent=2)
+        print(f"STAGE plan: dependency from pom → {dep.get('group')}:{dep.get('artifact')}:{dep.get('version')}")
+PY
+
+    if [ -d "$WORK_DIR" ]; then
+      echo "STAGE plan: rgctl discover ."
+      (
+        cd "$WORK_DIR"
+        if command -v rgctl >/dev/null 2>&1; then
+          rgctl discover . || echo "WARN: rgctl discover failed" >&2
+        else
+          echo "WARN: rgctl not on PATH" >&2
+        fi
+      )
+    fi
+
+    DEP_GROUP=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("group") or "")' "$BUNDLE")
+    DEP_ARTIFACT=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("artifact") or "")' "$BUNDLE")
+    DEP_VERSION=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("version") or "")' "$BUNDLE")
+    CVE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("cve_id") or "")' "$BUNDLE")
+
+    echo "STAGE plan: fetch OSV from TPA (best-effort)"
+    DEPENDENCY_GROUP="$DEP_GROUP" DEPENDENCY_ARTIFACT="$DEP_ARTIFACT" \
+      DEPENDENCY_VERSION="$DEP_VERSION" CVE_ID="$CVE_ID" \
+      python3 "$ROOT/scripts/tpa_fetch_osv.py" \
+        --osv-out "$OSV_OUT" --meta-out "$META_OUT" \
+        --group "$DEP_GROUP" --artifact "$DEP_ARTIFACT" \
+        --version "$DEP_VERSION" --cve "$CVE_ID" || true
+
+    if [ -d "$WORK_DIR" ] && command -v rgctl >/dev/null 2>&1; then
+      (
+        cd "$WORK_DIR"
+        mkdir -p .rgctl/osv
+        if [ -s "$OSV_OUT" ]; then
+          cp "$OSV_OUT" ".rgctl/osv/$(basename "$OSV_OUT")"
+          OSV_REL=".rgctl/osv/$(basename "$OSV_OUT")"
+          echo "STAGE plan: rgctl vuln triage / deps check / analyze (taint)"
+          rgctl -f json vuln triage --osv "$OSV_REL" > "$ANALYSIS_DIR/triage.json" 2>"$ANALYSIS_DIR/triage.err" || true
+          rgctl -f json deps check --osv "$OSV_REL" > "$ANALYSIS_DIR/deps.json" 2>"$ANALYSIS_DIR/deps.err" || true
+          rgctl -f json vuln analyze --osv "$OSV_REL" --with-cfg --with-taint --strict-reachability \
+            > "$ANALYSIS_DIR/analyze.json" 2>"$ANALYSIS_DIR/analyze.err" || \
+          rgctl -f json vuln analyze --osv "$OSV_REL" --strict-reachability \
+            > "$ANALYSIS_DIR/analyze.json" 2>"$ANALYSIS_DIR/analyze.err" || true
+        else
+          echo "STAGE plan: no TPA OSV — trying rgctl vuln fetch for landscape"
+          rgctl -f json vuln fetch > "$ANALYSIS_DIR/vuln-fetch.json" 2>"$ANALYSIS_DIR/vuln-fetch.err" || true
+        fi
+        if [ -n "$DEP_ARTIFACT" ]; then
+          SYM=$(rgctl -f json find "${DEP_ARTIFACT}*" --type class 2>/dev/null | python3 -c 'import sys,json
+try:
+  d=json.load(sys.stdin)
+  items=d if isinstance(d,list) else (d.get("items") or d.get("results") or [])
+  print((items[0].get("name") or items[0].get("symbol") or "") if items else "")
+except Exception:
+  print("")' || true)
+          if [ -n "$SYM" ]; then
+            echo "STAGE plan: blast-radius ${SYM}"
+            rgctl -f json blast-radius "$SYM" --depth 2 --summary \
+              > "$ANALYSIS_DIR/blast.json" 2>"$ANALYSIS_DIR/blast.err" || true
+          fi
+        fi
+      )
+    fi
+  else
+    echo "WARN: missing PROJECT_PATH/GITLAB_URL/PAT — bundle-only plan (no clone/OSV)" >&2
+  fi
+
+  # Ensure analysis JSON files are valid objects for the body builder
+  for f in analyze triage deps blast; do
+    python3 -c 'import json,sys,pathlib; p=pathlib.Path(sys.argv[1]);
+t=p.read_text(encoding="utf-8").strip() if p.is_file() else "";
+json.dump(json.loads(t) if t.startswith("{") or t.startswith("[") else {}, open(p,"w",encoding="utf-8"))' \
+      "$ANALYSIS_DIR/${f}.json" 2>/dev/null || echo '{}' > "$ANALYSIS_DIR/${f}.json"
+  done
+
+  PLAN_FILE=$(mktemp)
+  python3 "$ROOT/scripts/remiq_plan_issue_body.py" \
+    --bundle "$BUNDLE" \
+    --meta "$META_OUT" \
+    --analyze "$ANALYSIS_DIR/analyze.json" \
+    --triage "$ANALYSIS_DIR/triage.json" \
+    --deps "$ANALYSIS_DIR/deps.json" \
+    --blast "$ANALYSIS_DIR/blast.json" \
+    --out "$PLAN_FILE"
+  # remiq_plan_issue_body writes PLAN_FILE.meta
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
   MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta")).get("mr_iid") or 0)' "$PLAN_FILE")
@@ -228,7 +241,7 @@ PY
   fi
   NOTE='## Next step (human gate)
 
-**Not making a fix yet.** Review the remIQ plan on **this issue only**.
+**Deep-look complete — not making a fix yet.** Review the remIQ verdict, taint paths, blast, and communities on **this issue only**.
 
 Comment one of:
 
@@ -238,20 +251,19 @@ Comment one of:
 Do **not** approve on the merge request — approval is issue-only.'
   python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$IID" --body "$NOTE" || true
 
-  # Link from Renovate MR → plan issue (user finds the plan from the red MR).
   if [ -n "$PROJECT_PATH" ] && [ "$MR_IID_PLAN" != "0" ] && [ -n "$MR_IID_PLAN" ]; then
     if [ -z "$ISSUE_URL" ]; then
       ISSUE_URL="#${IID}"
     fi
-    MR_LINK_BODY="## Adapt plan ready for review
+    MR_LINK_BODY="## Adapt plan ready for review (remIQ deep-look)
 
-Automated validation failed on this MR. remIQ opened a remediation plan:
+Automated validation failed on this MR. remIQ fetched advisory context from TPA (when available), classified reachability / blast / communities against the source, and opened a remediation plan:
 
 **→ [Issue #${IID}: fix(lightwell): adapt for failing checks](${ISSUE_URL})**
 
 Please review the plan and approve **on that issue** (comment \`/approve-plan\` or \`/tweak-plan …\` there).
 
-After approval, the remIQ agent will push application/test adapts onto **this same MR** — there will not be a second merge request."
+After approval, the remIQ agent will push application/test adapts onto **this same MR** — there will not be a second merge request. \`pom.xml\` stays Renovate-owned."
     python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID_PLAN" --body "$MR_LINK_BODY" || true
     echo "STAGE plan: linked issue #${IID} from MR !${MR_IID_PLAN}"
   fi

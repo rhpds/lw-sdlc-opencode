@@ -5,14 +5,14 @@ description: PR-failure adapt — remIQ-shaped GitLab issue; apply after /approv
 
 # Adapt-plan
 
-Lightwell CI failure → remIQ-shaped plan issue → human gate → apply with
-rgctl knowledge graph + OpenSpec-style tasks.
+Lightwell CI failure → **remIQ deep-look** (TPA OSV + rgctl classify / blast /
+taint / communities) → plan issue → human gate → apply (no `pom.xml` edits).
 
 Related skills (vendored from remiq): `remediation-orchestrate`, `cve-impact`,
-`openspec-sec-patch`, `vuln-remediate`, `vuln-remediate-dep`.
+`openspec-sec-patch`, `vuln-remediate`, `vuln-remediate-dep`, `vuln-wave-planner`.
 
 Issue body shape: `references/issue-template.md` (aligned with
-[coolstore-weblogic#3](https://github.com/sshaaf/coolstore-weblogic/issues/3)).
+[remediation-orchestrate](https://github.com/sshaaf/remiq/blob/main/remediation-orchestrate/SKILL.md)).
 
 ## Commands on the issue (human)
 
@@ -21,10 +21,15 @@ Issue body shape: `references/issue-template.md` (aligned with
 | `/approve-plan` | Implement the current OpenSpec patch plan |
 | `/tweak-plan <text>` | Revise the plan from `<text>`, then implement |
 
-## Create issue (MODE=plan)
+## Create issue (MODE=plan) — deep-look
 
-Runner writes the remIQ-shaped body from the failure bundle (including
-`test_failures[]` with message + stacktrace), then:
+Runner (no code changes):
+
+1. Clone Renovate MR head; `rgctl discover .`
+2. Fetch OSV from TPA when credentials exist (`tpa_fetch_osv.py`); hydrate `.rgctl/osv/`
+3. Run remIQ analysis: `vuln triage` → `deps check` → `vuln analyze --with-cfg --with-taint` → `blast-radius`; TPA SBOM **affected communities**
+4. Write remIQ-shaped issue (verdict, call sites, taint paths, wave plan, communities, exact test failures, OpenSpec tasks that **never** bump the pom)
+5. Comment on the Renovate MR linking to the issue (approve **only on the issue**)
 
 ```bash
 python3 /app/scripts/gitlab_api.py issue-create \
@@ -34,11 +39,6 @@ python3 /app/scripts/gitlab_api.py issue-create \
   --labels lightwell-adapt-plan,remiq \
   --marker "lightwell-adapt:<project>:<mr-iid>:<key>"
 ```
-
-## After plan (MODE=plan)
-
-Runner creates the issue, then comments on the **Renovate MR** with a link to
-that issue. Humans approve **only on the issue**.
 
 ## On approve (MODE=apply)
 

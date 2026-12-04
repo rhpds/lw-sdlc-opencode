@@ -81,8 +81,9 @@ in issue updates and REMEDIATION.md. Re-run `rgctl update` after substantive edi
 
 ## MODE=plan
 
-Handled by the runner (deterministic remIQ-shaped GitLab issue with exact test
-failures). You are not invoked for plan.
+Handled by the runner: clone → TPA OSV (when available) → rgctl classify /
+blast / taint → remIQ-shaped issue with exact test failures. You are not
+invoked for plan. **pom.xml is never edited** (Renovate owns the bump).
 
 ## MODE=apply (issue comment `/approve-plan`)
 
@@ -91,9 +92,9 @@ Start/status notes may already be posted by the runner. Still:
 1. Read the issue OpenSpec patch plan and exact test failures.
 2. Keep git identity as **remIQ agent** (already configured) — do not change it.
 3. `rgctl discover .` then implement under `src/main`, `src/test`, `REMEDIATION.md` on the **Renovate MR branch** (already checked out).
-4. `mvn verify` (max 3 failing rounds). Never edit `pom.xml`.
+4. Prefer remIQ verify: `rgctl update` + `rgctl vuln analyze --strict-reachability` when OSV is present, then `mvn verify` (max 3 failing rounds). Never edit `pom.xml`.
 5. On green: `git commit` + `git push` to that same branch — **one MR only** (do not `mr-create`).
-6. **Status:** `issue-note` and `mr-note` on the Renovate MR with summary + `mvn verify` result.
+6. **Status:** `issue-note` and `mr-note` on the Renovate MR with summary + verify results.
 7. Label `lightwell-adapt-applied` on the plan issue.
 
 ## MODE=tweak (issue comment `/tweak-plan …`)
