@@ -468,9 +468,9 @@ PY
     THREAT_SRC="${ANALYSIS_MAIN}/threat-model.json"
   fi
   if [ -s "$THREAT_SRC" ] && [ -n "$PROJECT_PATH" ]; then
-    THREAT_MODEL_NAMED="${HOME}/remiq-analysis/threat-model.json"
-    mkdir -p "$(dirname "$THREAT_MODEL_NAMED")"
-    cp "$THREAT_SRC" "$THREAT_MODEL_NAMED"
+    # Upload uses basename; source is already …/threat-model.json under HOME.
+    # Do not cp onto itself (busybox cp fails; set -e aborts before issue-create).
+    THREAT_MODEL_NAMED="$THREAT_SRC"
     echo "STAGE plan: uploading threat-model.json for Verdict link"
     THREAT_MODEL_LINK=$(
       python3 "$API" project-upload --path "$PROJECT_PATH" --file "$THREAT_MODEL_NAMED" 2>/dev/null \
@@ -500,28 +500,30 @@ PY
   MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta")).get("mr_iid") or 0)' "$PLAN_FILE")
 
-  ATTACH_ARGS=()
+  # POSIX /bin/sh (Sandbox entrypoint) — no bash arrays.
+  ATTACH_FLAGS=""
   if [ -s "$OPENVEX_FILE" ]; then
     # GitLab uploads keep the basename — stage as openvex.json for a clear download name.
     OPENVEX_NAMED="${HOME}/remiq-analysis/openvex.json"
     mkdir -p "$(dirname "$OPENVEX_NAMED")"
     cp "$OPENVEX_FILE" "$OPENVEX_NAMED"
-    ATTACH_ARGS+=(--attach "$OPENVEX_NAMED")
+    ATTACH_FLAGS="${ATTACH_FLAGS} --attach ${OPENVEX_NAMED}"
     echo "STAGE plan: OpenVEX document ready ($(wc -c < "$OPENVEX_NAMED" | tr -d ' ') bytes)"
   else
     echo "WARN: OpenVEX file missing after plan body build" >&2
   fi
   if [ -n "$THREAT_MODEL_NAMED" ] && [ -s "$THREAT_MODEL_NAMED" ]; then
-    ATTACH_ARGS+=(--attach "$THREAT_MODEL_NAMED")
+    ATTACH_FLAGS="${ATTACH_FLAGS} --attach ${THREAT_MODEL_NAMED}"
   fi
 
+  # shellcheck disable=SC2086
   CREATE_OUT=$(python3 "$API" issue-create \
     --path "$PROJECT_PATH" \
     --title "fix(lightwell): adapt for failing checks" \
     --description-file "$PLAN_FILE" \
     --labels lightwell-adapt-plan,remiq \
     --marker "$MARKER" \
-    "${ATTACH_ARGS[@]}" 2>&1) || {
+    ${ATTACH_FLAGS} 2>&1) || {
       echo "$CREATE_OUT" >&2
       echo "ERROR: issue-create failed" >&2
       rm -f "$PLAN_FILE" "$PLAN_FILE.meta" "$OPENVEX_FILE"
@@ -1053,10 +1055,12 @@ if [ "$MODE" != "plan" ]; then
       echo "ERROR: cannot determine MR source branch for push" >&2
       exit 9
     fi
-    if [[ "$PUSH_REF" == mr-* ]]; then
-      echo "ERROR: refusing to push to synthetic branch ${PUSH_REF} (not the Renovate MR source)" >&2
-      exit 9
-    fi
+    case "$PUSH_REF" in
+      mr-*)
+        echo "ERROR: refusing to push to synthetic branch ${PUSH_REF} (not the Renovate MR source)" >&2
+        exit 9
+        ;;
+    esac
     echo "STAGE finish: git push origin HEAD:${PUSH_REF}"
     GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false push origin "HEAD:${PUSH_REF}" \
       || { echo "ERROR: git push to ${PUSH_REF} failed" >&2; exit 9; }
