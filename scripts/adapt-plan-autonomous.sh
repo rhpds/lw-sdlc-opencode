@@ -3,8 +3,8 @@
 #
 # Modes (ADAPT_PLAN_MODE):
 #   plan   — deterministic GitLab issue+plan (no LLM). Instruct /approve-plan|/tweak-plan.
-#   apply  — LLM implements the issue plan and opens a fix MR (after /approve-plan).
-#   tweak  — LLM revises from COMMENT_BODY, then implements (/tweak-plan).
+#   apply  — LLM implements the issue plan on the Renovate MR branch (after /approve-plan).
+#   tweak  — LLM revises from COMMENT_BODY, then implements on that same MR (/tweak-plan).
 #
 # Env:
 #   FAILURE_BUNDLE_PATH, GITLAB_URL, GITLAB_PAT/GITLAB_TOKEN
@@ -23,6 +23,17 @@ MODE="${ADAPT_PLAN_MODE:-plan}"
 ISSUE_IID="${ISSUE_IID:-}"
 COMMENT_BODY="${COMMENT_BODY:-}"
 API="${ROOT}/scripts/gitlab_api.py"
+
+# Prefer remIQ agent PAT (issues/notes/pushes attributed to that GitLab user).
+if [ -z "${GITLAB_PAT:-}${GITLAB_TOKEN:-}" ] && [ -n "${GITLAB_PAT_FALLBACK:-}" ]; then
+  export GITLAB_PAT="${GITLAB_PAT_FALLBACK}"
+  export GITLAB_TOKEN="${GITLAB_PAT_FALLBACK}"
+  echo "STAGE auth: using GITLAB_PAT_FALLBACK (root) — remiq-agent secret missing"
+elif [ -n "${GITLAB_PAT:-}" ] || [ -n "${GITLAB_TOKEN:-}" ]; then
+  export GITLAB_PAT="${GITLAB_PAT:-${GITLAB_TOKEN}}"
+  export GITLAB_TOKEN="${GITLAB_TOKEN:-${GITLAB_PAT}}"
+  echo "STAGE auth: GitLab PAT present (user=${GITLAB_USERNAME:-unknown})"
+fi
 
 if [ ! -f "$BUNDLE" ]; then
   echo "ERROR: missing failure bundle at $BUNDLE" >&2
@@ -155,9 +166,9 @@ Use the rgctl knowledge graph after clone (`rgctl discover .`) to refine sinks a
 2. Adapt application code under `src/main/` and tests under `src/test/` only — **never edit `pom.xml`**.
 3. Document the approach in `REMEDIATION.md`.
 4. Run `mvn verify` until green.
-5. Open a fix MR that includes `Closes` this issue.
+5. Push adapt commits onto Renovate MR !{mr} (one MR — do **not** open a second MR).
 
-Human review gate: this plan is **not applied** until a human comments `/approve-plan` or `/tweak-plan …` on this issue.
+Human review gate: this plan is **not applied** until a human comments `/approve-plan` or `/tweak-plan …` **on this issue** (not on the MR).
 
 ---
 
@@ -172,10 +183,10 @@ mvn -B verify
 
 ## Ready to execute?
 
-Comment on **this issue**:
+Approve **only on this issue** (the Renovate MR only links here):
 
-- `/approve-plan` — implement the plan (agent comments on the issue + Renovate MR, then opens a fix MR)
-- `/tweak-plan <instructions>` — revise the plan, then implement
+- `/approve-plan` — implement on MR !{mr} (agent comments here + on the MR, then pushes adapt commits to that branch)
+- `/tweak-plan <instructions>` — revise the plan, then implement on the same MR
 
 <details><summary>Failure bundle</summary>
 
@@ -194,10 +205,11 @@ open(os.environ["PLAN_FILE"] + ".meta", "w", encoding="utf-8").write(
 PY
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
   MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
+  MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta")).get("mr_iid") or 0)' "$PLAN_FILE")
 
   CREATE_OUT=$(python3 "$API" issue-create \
     --path "$PROJECT_PATH" \
-    --title "remIQ / Lightwell: adapt plan for failing checks" \
+    --title "fix(lightwell): adapt for failing checks" \
     --description-file "$PLAN_FILE" \
     --labels lightwell-adapt-plan,remiq \
     --marker "$MARKER" 2>&1) || {
@@ -208,6 +220,7 @@ PY
     }
   echo "$CREATE_OUT"
   IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"iid\"\s*:\s*(\d+)", sys.stdin.read()); print(m.group(1) if m else "")')
+  ISSUE_URL=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"web_url\"\s*:\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')
   rm -f "$PLAN_FILE" "$PLAN_FILE.meta"
   if [ -z "$IID" ]; then
     echo "ERROR: could not parse issue iid from issue-create output" >&2
@@ -215,15 +228,33 @@ PY
   fi
   NOTE='## Next step (human gate)
 
-**Not making a fix yet.** This issue is the remIQ plan only.
+**Not making a fix yet.** Review the remIQ plan on **this issue only**.
 
 Comment one of:
 
-- `/approve-plan` — implement the OpenSpec patch plan as written
-- `/tweak-plan <instructions>` — revise the plan, then implement
+- `/approve-plan` — push adapt commits onto the linked Renovate MR (one MR)
+- `/tweak-plan <instructions>` — revise the plan, then implement on that same MR
 
-On accept the agent comments here **and** on the Renovate MR that it is now making the fix, then posts status again when the fix MR is ready (or with findings if it cannot finish).'
+Do **not** approve on the merge request — approval is issue-only.'
   python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$IID" --body "$NOTE" || true
+
+  # Link from Renovate MR → plan issue (user finds the plan from the red MR).
+  if [ -n "$PROJECT_PATH" ] && [ "$MR_IID_PLAN" != "0" ] && [ -n "$MR_IID_PLAN" ]; then
+    if [ -z "$ISSUE_URL" ]; then
+      ISSUE_URL="#${IID}"
+    fi
+    MR_LINK_BODY="## Adapt plan ready for review
+
+Automated validation failed on this MR. remIQ opened a remediation plan:
+
+**→ [Issue #${IID}: fix(lightwell): adapt for failing checks](${ISSUE_URL})**
+
+Please review the plan and approve **on that issue** (comment \`/approve-plan\` or \`/tweak-plan …\` there).
+
+After approval, the remIQ agent will push application/test adapts onto **this same MR** — there will not be a second merge request."
+    python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID_PLAN" --body "$MR_LINK_BODY" || true
+    echo "STAGE plan: linked issue #${IID} from MR !${MR_IID_PLAN}"
+  fi
   echo "STAGE complete: MODE=plan issue !${IID} marker=${MARKER}"
   exit 0
 fi
@@ -308,9 +339,10 @@ START_BODY="## remIQ apply started
 
 - Adapting \`src/main\` / \`src/test\` / \`REMEDIATION.md\` only (never \`pom.xml\`)
 - Using rgctl knowledge graph (\`rgctl discover .\`)
-- Will comment again here (and on the Renovate MR) with status once the fix MR is ready — or with findings if it cannot finish
+- Pushing commits onto Renovate MR !\`${MR_IID}\` (one MR — no second merge request)
+- Will comment again here and on that MR with status when done
 
-Issue: #\`${ISSUE_IID:-unknown}\` · Renovate MR: !\`${MR_IID}\`"
+Issue: #\`${ISSUE_IID:-unknown}\` · MR: !\`${MR_IID}\`"
 if [ -n "$PROJECT_PATH" ] && [ -n "$ISSUE_IID" ]; then
   python3 "$API" issue-note --path "$PROJECT_PATH" --issue-iid "$ISSUE_IID" --body "$START_BODY" || true
 fi
@@ -328,6 +360,14 @@ if [ -z "$PROJECT_PATH" ] || [ -z "$GITLAB_URL" ] || [ -z "$GITLAB_PAT" ]; then
   echo "ERROR: PROJECT_PATH/GITLAB_URL/GITLAB_PAT required for apply clone" >&2
   exit 7
 fi
+# Commits from the adapt agent must attribute to this identity (not root/PAT).
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-remIQ agent}"
+export GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-remiq-agent@lightwell.local}"
+export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-$GIT_AUTHOR_NAME}"
+export GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-$GIT_AUTHOR_EMAIL}"
+git config --global user.name "$GIT_AUTHOR_NAME"
+git config --global user.email "$GIT_AUTHOR_EMAIL"
+echo "STAGE prep: git identity ${GIT_AUTHOR_NAME} <${GIT_AUTHOR_EMAIL}>"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 CLONE_URL=$(GITLAB_URL="$GITLAB_URL" GITLAB_PAT="$GITLAB_PAT" PROJECT_PATH="$PROJECT_PATH" python3 - <<'PY'
@@ -455,38 +495,43 @@ common = (
     f"Working tree is ALREADY cloned at `{work_dir}` and `rgctl discover .` was run.\n"
     f"cd {work_dir} immediately. Use `rgctl -f json find|callers|blast-radius` as needed.\n"
     "Use python3 /app/scripts/gitlab_api.py for GitLab I/O "
-    "(issue-note / mr-note / mr-create / issue-get). "
+    "(issue-note / mr-note / issue-get / issue-label). "
     "For notes, write the markdown to a file and pass --body-file (avoid shell backticks).\n"
+    "Git identity is already set to `remIQ agent` — do not change user.name/email.\n"
+    "ONE MR ONLY: push adapt commits to the current Renovate MR branch "
+    f"(renovate_mr_iid={mr_iid}). Do NOT create a second merge request with mr-create.\n"
     "You MUST edit sources under src/main and/or src/test, run `mvn -B verify` "
     "(Java/Maven are on PATH; settings may mirror tenant Nexus via /tmp/.m2/settings.xml), "
-    "open a fix MR, and post status notes. Do not end the turn with only a plan.\n\n"
+    "git add/commit/push to the checked-out MR branch, and post status notes.\n\n"
     f"project_path={project_path} renovate_mr_iid={mr_iid} work_dir={work_dir}\n\n"
     "Failure bundle:\n```json\n" + bundle_txt + "\n```\n"
 )
 
 status_done = (
-    "On success: open fix MR with Closes "
-    f"#{issue_iid}; label lightwell-adapt-applied; "
-    "issue-note AND mr-note (Renovate MR if known) with status: fix MR URL, "
-    "what changed, and `mvn verify` result.\n"
+    "On success: git push to the Renovate MR branch (already checked out); "
+    f"label issue #{issue_iid} lightwell-adapt-applied; "
+    f"issue-note AND mr-note on !{mr_iid} with status: what changed, "
+    "`mvn verify` result, and that adapts landed on this same MR.\n"
     "On failure after retries: issue-note + mr-note with findings; do not claim success.\n"
 )
 
 if mode == "tweak":
     text = common + (
-        f"MODE=tweak. Issue iid=#{issue_iid}.\n"
+        f"MODE=tweak. Issue iid=#{issue_iid}. Renovate MR !{mr_iid}.\n"
         f"Human tweak comment:\n```\n{comment}\n```\n"
         "1. Update the issue description (remIQ sections / OpenSpec tasks) per the tweak.\n"
-        "2. Implement under src/main, src/test, REMEDIATION.md.\n"
+        "2. Implement under src/main, src/test, REMEDIATION.md on the MR branch.\n"
         "3. mvn verify (max 3 failing rounds).\n"
+        "4. git commit + git push origin HEAD (same Renovate branch).\n"
         + status_done
     )
 else:
     text = common + (
-        f"MODE=apply (/approve-plan). Issue iid=#{issue_iid}.\n"
+        f"MODE=apply (/approve-plan). Issue iid=#{issue_iid}. Renovate MR !{mr_iid}.\n"
         "1. Read the issue OpenSpec patch plan (do not wait for further approval).\n"
-        "2. Implement under src/main, src/test, REMEDIATION.md.\n"
+        "2. Implement under src/main, src/test, REMEDIATION.md on the MR branch.\n"
         "3. mvn verify (max 3 failing rounds).\n"
+        "4. git commit + git push origin HEAD (same Renovate branch — one MR).\n"
         + status_done
     )
 
@@ -564,10 +609,10 @@ mr=os.environ.get("MR_IID","0")
 wd=os.environ.get("WORK_DIR","/tmp/work")
 text=(
   f"Continue MODE=apply. You stopped early. cd {wd} now. "
-  "Inspect the Exact test failures (SwiftMessageParserIT nesting). "
+  "Inspect the Exact test failures. "
   "Edit src/main and/or src/test (never pom.xml), run mvn verify, "
-  f"open a fix MR with Closes #{iid}, then issue-note + mr-note (!{mr}) with status. "
-  "Do not stop until those notes are posted."
+  f"commit and push to the Renovate MR !{mr} branch (no second MR), "
+  f"then issue-note + mr-note with status. Do not stop until those notes are posted."
 )
 print(json.dumps({"parts":[{"type":"text","text":text}]}))
 PY

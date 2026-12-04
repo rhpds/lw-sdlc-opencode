@@ -66,9 +66,9 @@ If rgctl is unavailable, list stack frames under `src/main` / `src/test` from th
 1. … (never edit `pom.xml`)
 2. …
 3. `mvn verify` green
-4. Fix MR with `Closes #{issue}`
+4. Push adapts onto Renovate MR !{mr_iid} (one MR — no second MR)
 
-Human review gate: this plan is **not applied** until `/approve-plan` or `/tweak-plan …`.
+Human review gate: this plan is **not applied** until `/approve-plan` or `/tweak-plan …` **on this issue**.
 
 ---
 
@@ -83,7 +83,7 @@ mvn -B verify
 
 ## Ready to execute?
 
-Comment on **this issue**:
+Approve **only on this issue** (Renovate MR links here):
 
-- `/approve-plan` — implement the plan
-- `/tweak-plan <instructions>` — revise, then implement
+- `/approve-plan` — implement on the linked Renovate MR
+- `/tweak-plan <instructions>` — revise, then implement on that same MR

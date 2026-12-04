@@ -89,11 +89,12 @@ failures). You are not invoked for plan.
 Start/status notes may already be posted by the runner. Still:
 
 1. Read the issue OpenSpec patch plan and exact test failures.
-2. `rgctl discover .` then implement under `src/main`, `src/test`, `REMEDIATION.md`.
-3. `mvn verify` (max 3 failing rounds). Never edit `pom.xml`.
-4. On green: fix MR with `Closes #<iid>` via `gitlab_api.py mr-create` (Dev Spaces link).
-5. **Status:** `issue-note` and `mr-note` on the Renovate MR with fix MR URL + summary.
-6. Label `lightwell-adapt-applied`.
+2. Keep git identity as **remIQ agent** (already configured) — do not change it.
+3. `rgctl discover .` then implement under `src/main`, `src/test`, `REMEDIATION.md` on the **Renovate MR branch** (already checked out).
+4. `mvn verify` (max 3 failing rounds). Never edit `pom.xml`.
+5. On green: `git commit` + `git push` to that same branch — **one MR only** (do not `mr-create`).
+6. **Status:** `issue-note` and `mr-note` on the Renovate MR with summary + `mvn verify` result.
+7. Label `lightwell-adapt-applied` on the plan issue.
 
 ## MODE=tweak (issue comment `/tweak-plan …`)
 

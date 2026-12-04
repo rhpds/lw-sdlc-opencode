@@ -29,21 +29,26 @@ Runner writes the remIQ-shaped body from the failure bundle (including
 ```bash
 python3 /app/scripts/gitlab_api.py issue-create \
   --path "<project_path>" \
-  --title "remIQ / Lightwell: adapt plan for failing checks" \
+  --title "fix(lightwell): adapt for failing checks" \
   --description-file /tmp/plan.md \
   --labels lightwell-adapt-plan,remiq \
   --marker "lightwell-adapt:<project>:<mr-iid>:<key>"
 ```
 
+## After plan (MODE=plan)
+
+Runner creates the issue, then comments on the **Renovate MR** with a link to
+that issue. Humans approve **only on the issue**.
+
 ## On approve (MODE=apply)
 
 Runner posts start notes on the **issue** and the **Renovate MR**, then the
-agent implements. When done, agent posts status notes (fix MR URL or findings)
-on both again.
+agent implements on the Renovate branch. When done, agent posts status notes
+(what changed / findings) on both again — still one MR.
 
 ```bash
-python3 /app/scripts/gitlab_api.py issue-note --path … --issue-iid N --body "…"
-python3 /app/scripts/gitlab_api.py mr-note --path … --mr-iid M --body "…"
+python3 /app/scripts/gitlab_api.py issue-note --path … --issue-iid N --body-file …
+python3 /app/scripts/gitlab_api.py mr-note --path … --mr-iid M --body-file …
 ```
 
 ## rgctl
@@ -69,10 +74,10 @@ lightwell-adapt:<project-path>:<mr-iid>:<pipeline-run-or-sha>
 | `remiq` | remIQ-shaped remediation plan |
 | `lightwell-adapt-applied` | Fix MR opened or findings posted after apply/tweak |
 
-## Branch / MR (apply/tweak)
+## Branch / MR (apply/tweak) — one MR
 
-- Branch: `lightwell/adapt-<issue-iid>-<short>`
-- MR title: `fix(lightwell): adapt for #<iid>`
-- Description must include `Closes #<iid>`
-- Prefer `python3 /app/scripts/gitlab_api.py mr-create …` so the
-  **Open in Dev Spaces** link is appended when `DEVSPACES_FACTORY_BASE` is set.
+- Git author/committer: `remIQ agent <remiq-agent@lightwell.local>` (runner sets this; do not override)
+- Work on the **existing Renovate MR branch** (already checked out); push there
+- Issue title (plan): `fix(lightwell): adapt for failing checks` — no "remIQ" in the title
+- Do **not** open a second MR (`mr-create` is for other flows)
+- Status notes on the plan issue and the Renovate MR when done
