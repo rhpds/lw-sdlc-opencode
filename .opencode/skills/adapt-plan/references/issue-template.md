@@ -1,8 +1,10 @@
 # Lightwell adapt-plan issue body (remIQ deep-look)
 
-`MODE=plan` fills this shape after cloning the Renovate MR head, fetching OSV
-from TPA (when available), and running rgctl classify / blast / taint analysis.
-**Never edit `pom.xml`.** Apply only changes `src/main`, `src/test`, `REMEDIATION.md`.
+`MODE=plan` fills this shape after deep-look on **main** (vulnerable baseline),
+fetching OSV from TPA (when available), running rgctl classify / blast / taint,
+then a second **stock** analysis on the Renovate MR head for the already-fixed
+report. **Never edit `pom.xml`.** Apply only changes `src/main`, `src/test`,
+`REMEDIATION.md`.
 
 ---
 
@@ -12,7 +14,8 @@ from TPA (when available), and running rgctl classify / blast / taint analysis.
 **Repository:** `{project_path}`  
 **Merge request:** !{mr_iid}  
 **PipelineRun:** `{pipeline_run}`  
-**Dependency:** `{group}:{artifact}:{version}`  
+**Deep-look baseline:** `main` (plan body); MR head used only for the already-fixed report  
+**Dependency:** `{group}:{artifact}:{version}` (previous / main `{previous}`)  
 **Advisory / CVE:** `{osv_id}` / `{cve_id}`  
 **OSV source:** `{tpa-advisory | synthesized | unavailable}`  
 **Analysis date:** `{generated_at}`  
@@ -24,14 +27,27 @@ from TPA (when available), and running rgctl classify / blast / taint analysis.
 
 | Field | Value |
 |---|---|
-| Exploitability | `{exploitability}` |
+| Exploitability (main) | `{exploitability}` |
 | Justification | `{justification}` |
 | Affected dependency | `{coordinate}` |
 | Failing checks | `{failing_checks}` |
 | Exact failing tests | `{failing_test_count}` |
 | Phases reached | `{phases}` |
 
-> CI failed after the Renovate bump. remIQ deep-look runs before any code change.
+> CI failed after the Renovate bump. remIQ deep-look for this plan runs on **main**.
+
+---
+
+## What the Renovate MR already fixed
+
+| | Version | Exploitability (that tree) |
+|---|---|---|
+| main (plan baseline) | `{main_version}` | `{main_exploitability}` |
+| MR head | `{mr_version}` | `{mr_exploitability}` |
+
+**Already addressed by the MR** — usually the pom bump + stock `not_affected`.
+
+**Still open** — first-party adapt / red CI until `/approve-plan`.
 
 ---
 
@@ -59,7 +75,13 @@ For each entry in `test_failures[]`:
 
 ## Taint / reachability paths
 
-Numbered paths from `rgctl vuln analyze --with-cfg --with-taint` (or note if unavailable).
+(From **main** deep-look — Mermaid + hop counts.)
+
+---
+
+## Attack boundaries
+
+(`blast-radius --classify-boundary` on first-party callers.)
 
 ---
 
@@ -67,7 +89,7 @@ Numbered paths from `rgctl vuln analyze --with-cfg --with-taint` (or note if una
 
 | Dependency | Exploitability | Blast radius | Direct dep | Fix type |
 |---|---|---|---|---|
-| `{coordinate}` | `{verdict}` | {score} | yes | code adapt (pom owned by Renovate) |
+| `{coordinate}` | `{exploitability}` | `{blast}` | yes | code adapt (pom owned by Renovate) |
 
 ---
 
@@ -81,31 +103,6 @@ Numbered paths from `rgctl vuln analyze --with-cfg --with-taint` (or note if una
 
 ## OpenSpec patch plan
 
-**Tasks:**
+Class-level change table derived from main deep-look + tasks (never bump pom).
 
-1. Confirm remIQ verdict / taint paths (never edit `pom.xml`)
-2. Adapt `src/main/` call sites
-3. Augment / add `src/test/` coverage for the patched path
-4. `REMEDIATION.md` + `mvn verify` green
-5. Push onto Renovate MR !{mr_iid} (one MR)
-
-Human review gate: approve **only on this issue**.
-
----
-
-## Verification commands
-
-```bash
-rgctl discover .
-rgctl update
-rgctl -f json vuln analyze --osv .rgctl/osv/<advisory>.json --strict-reachability
-rgctl -f json review paths --synthetic-head worktree --max-symbols 25
-mvn -B verify
-```
-
----
-
-## Ready to execute?
-
-- `/approve-plan` — implement on the linked Renovate MR
-- `/tweak-plan <instructions>` — revise, then implement on that same MR
+Human gate: `/approve-plan` or `/tweak-plan …` **on this issue** only.

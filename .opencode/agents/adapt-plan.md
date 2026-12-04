@@ -73,7 +73,7 @@ Skills to load as needed: `adapt-plan`, `remediation-orchestrate`, `cve-impact`,
 After cloning the app repo:
 
 ```bash
-rgctl discover .
+rgctl discover . --full
 ```
 
 Then query callers / blast radius / find before editing. Prefer graph evidence
@@ -91,7 +91,7 @@ Start/status notes may already be posted by the runner. Still:
 
 1. Read the issue OpenSpec patch plan and exact test failures.
 2. Keep git identity as **remIQ agent** (already configured) — do not change it.
-3. `rgctl discover .` then implement under `src/main`, `src/test`, `REMEDIATION.md` on the **Renovate MR branch** (already checked out).
+3. `rgctl discover . --full` then implement under `src/main`, `src/test`, `REMEDIATION.md` on the **Renovate MR branch** (already checked out).
 4. Prefer remIQ verify: `rgctl update` + `rgctl vuln analyze --strict-reachability` when OSV is present, then `mvn verify` (max 3 failing rounds). Never edit `pom.xml`.
 5. On green: `git commit` + `git push` to that same branch — **one MR only** (do not `mr-create`).
 6. **Status:** `issue-note` and `mr-note` on the Renovate MR with summary + verify results.

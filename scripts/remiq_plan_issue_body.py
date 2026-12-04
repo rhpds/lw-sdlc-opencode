@@ -29,17 +29,43 @@ def fmt_failure(tf: dict) -> str:
     return f"### `{cls}#{name}` ({kind})\n\n```text\n{msg}\n\n{stack}\n```\n"
 
 
+def _sink_taint(analyze: dict) -> dict:
+    st = analyze.get("sink_taint")
+    return st if isinstance(st, dict) else {}
+
+
 def extract_call_sites(analyze: dict, test_failures: list) -> list[str]:
     sites: list[str] = []
-    for key in ("call_sites", "sink_callers", "paths"):
-        for item in analyze.get(key) or []:
+    st = _sink_taint(analyze)
+    # rgctl vuln analyze nests call evidence under sink_taint.
+    bags = [
+        analyze.get("call_sites"),
+        analyze.get("sink_callers"),
+        analyze.get("affected_method_callers"),
+        st.get("call_sites"),
+        st.get("sink_callers"),
+    ]
+    for bag in bags:
+        for item in bag or []:
             if isinstance(item, dict):
-                file = item.get("file") or item.get("path") or ""
+                file = (
+                    item.get("file")
+                    or item.get("file_path")
+                    or item.get("path")
+                    or ""
+                )
                 line = item.get("line") or item.get("start_line") or ""
-                sink = item.get("sink") or item.get("symbol") or item.get("name") or ""
+                sink = (
+                    item.get("sink")
+                    or item.get("target_method")
+                    or item.get("symbol")
+                    or item.get("caller")
+                    or item.get("name")
+                    or ""
+                )
                 sites.append(f"| `{file}` | {line} | `{sink}` |")
             elif isinstance(item, str):
-                sites.append(f"| `{item[:180]}` |  |  |")
+                sites.append(f"|  |  | `{item[:180]}` |")
             if len(sites) >= 12:
                 return sites
     for tf in test_failures:
@@ -52,12 +78,155 @@ def extract_call_sites(analyze: dict, test_failures: list) -> list[str]:
     return sites
 
 
+def _short_symbol(raw: str) -> str:
+    """Human label for diagrams: drop file coords, keep Class.method."""
+    s = (raw or "").strip()
+    if not s:
+        return "?"
+    # "Foo.bar (src/...:12)" → "Foo.bar"
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip()
+    parts = s.split(".")
+    if len(parts) >= 2:
+        return f"{parts[-2]}.{parts[-1]}"
+    return s[:80]
+
+
+def _mermaid_id(label: str, used: dict[str, str]) -> str:
+    """Stable mermaid node id from a display label."""
+    if label in used:
+        return used[label]
+    base = re.sub(r"[^A-Za-z0-9_]", "_", label)[:48] or "n"
+    if base[0].isdigit():
+        base = "n_" + base
+    candidate = base
+    n = 1
+    existing = set(used.values())
+    while candidate in existing:
+        n += 1
+        candidate = f"{base}_{n}"
+    used[label] = candidate
+    return candidate
+
+
+def _edge_pair(item: dict | str) -> tuple[str, str, int | None] | None:
+    """Return (from, to, hops) for a path or caller_chain entry."""
+    if isinstance(item, str) and "→" in item:
+        left, _, right = item.partition("→")
+        hops = None
+        m = re.search(r"\((\d+)\s*hops?\)", item, re.I)
+        if m:
+            hops = int(m.group(1))
+        return left.strip(), right.strip(), hops
+    if not isinstance(item, dict):
+        return None
+    src = item.get("source") or item.get("from") or ""
+    dst = item.get("sink") or item.get("to") or ""
+    if not src or not dst:
+        return None
+    hops = item.get("hops")
+    try:
+        hops_i = int(hops) if hops is not None else None
+    except (TypeError, ValueError):
+        hops_i = None
+    return str(src), str(dst), hops_i
+
+
+def mermaid_taint_diagram(
+    paths: list,
+    chains: list,
+    *,
+    sink: str = "",
+) -> str:
+    """GitLab-flavoured mermaid flowchart for reachability edges."""
+    # (src_label, dst_label, hops)
+    edges: list[tuple[str, str, int | None]] = []
+    seen: set[tuple[str, str]] = set()
+    for bag in (paths, chains):
+        for item in bag or []:
+            pair = _edge_pair(item)
+            if not pair:
+                continue
+            raw_a, raw_b, hops = pair
+            a, b = _short_symbol(raw_a), _short_symbol(raw_b)
+            key = (a, b)
+            if key in seen or a == b:
+                continue
+            seen.add(key)
+            edges.append((a, b, hops))
+            if len(edges) >= 10:
+                break
+        if len(edges) >= 10:
+            break
+    if not edges and sink:
+        # At least show the sink node when we only have resolution metadata.
+        edges.append(("(callers)", _short_symbol(sink), None))
+    if not edges:
+        return ""
+
+    ids: dict[str, str] = {}
+    lines = [
+        "```mermaid",
+        "flowchart LR",
+        "  classDef src fill:#fef3c7,stroke:#b45309,color:#111",
+        "  classDef sink fill:#fee2e2,stroke:#b91c1c,color:#111",
+        "  classDef mid fill:#e0f2fe,stroke:#0369a1,color:#111",
+    ]
+    sources = {a for a, _, _ in edges}
+    sinks = {b for _, b, _ in edges}
+    for a, b, hops in edges:
+        ida, idb = _mermaid_id(a, ids), _mermaid_id(b, ids)
+        la = a.replace('"', "'")
+        lb = b.replace('"', "'")
+        if hops is None:
+            edge = f'  {ida}["{la}"] --> {idb}["{lb}"]'
+        else:
+            hop_label = f"{hops} hop" if hops == 1 else f"{hops} hops"
+            edge = f'  {ida}["{la}"] -- "{hop_label}" --> {idb}["{lb}"]'
+        lines.append(edge)
+    for label, nid in ids.items():
+        if label in sinks and label not in sources:
+            lines.append(f"  class {nid} sink")
+        elif label in sources and label not in sinks:
+            lines.append(f"  class {nid} src")
+        else:
+            lines.append(f"  class {nid} mid")
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
 def extract_taint_paths(analyze: dict) -> str:
-    paths = analyze.get("paths") or analyze.get("taint_paths") or []
-    if not paths:
-        return "_No taint/reachability paths returned by `rgctl vuln analyze` (advisory may lack sink symbols, or OSV was unavailable)._\n"
+    st = _sink_taint(analyze)
+    paths = (
+        analyze.get("paths")
+        or analyze.get("taint_paths")
+        or st.get("paths")
+        or []
+    )
+    chains = list(st.get("caller_chains") or analyze.get("caller_chains") or [])
+    # Synthesize chains from call_sites / sink_callers when PDG paths are empty
+    # (common for Lightwell advisories that only resolve callers).
+    if not chains:
+        sink = str(st.get("sink") or analyze.get("sink") or "")
+        for site in st.get("call_sites") or analyze.get("call_sites") or []:
+            if not isinstance(site, dict):
+                continue
+            caller = site.get("caller") or site.get("symbol") or ""
+            tgt = site.get("target_method") or sink or site.get("sink") or ""
+            if caller and tgt:
+                chains.append(
+                    {
+                        "from": caller,
+                        "to": tgt,
+                        "hops": site.get("hops") if site.get("hops") is not None else 1,
+                        "file": site.get("file") or site.get("file_path") or "",
+                        "line": site.get("line"),
+                    }
+                )
+        for caller in st.get("sink_callers") or analyze.get("affected_method_callers") or []:
+            if isinstance(caller, str) and sink:
+                chains.append({"from": caller, "to": sink, "hops": 1})
     rows = []
-    for i, p in enumerate(paths[:8], 1):
+    for i, p in enumerate(list(paths)[:8], 1):
         if isinstance(p, dict):
             rows.append(
                 f"{i}. `{p.get('source') or p.get('from') or '?'}` → "
@@ -66,7 +235,55 @@ def extract_taint_paths(analyze: dict) -> str:
             )
         else:
             rows.append(f"{i}. `{str(p)[:240]}`")
-    return "\n".join(rows) + "\n"
+    # caller_chains are the usual evidence when PDG paths[] is empty
+    chain_rows_start = len(rows)
+    if not rows and chains:
+        for i, c in enumerate(list(chains)[:8], 1):
+            if isinstance(c, dict):
+                hops = c.get("hops")
+                hop_s = f" ({hops} hops)" if hops is not None else ""
+                rows.append(
+                    f"{i}. `{c.get('from') or '?'}` → `{c.get('to') or '?'}`{hop_s}"
+                )
+            else:
+                rows.append(f"{i}. `{str(c)[:240]}`")
+    if rows:
+        note = ""
+        if st.get("sink"):
+            note = (
+                f"_Sink `{st.get('sink')}` "
+                f"(resolution: `{st.get('sink_resolution') or 'n/a'}`"
+                f"{'; CFG' if st.get('cfg_available') else ''})._\n\n"
+            )
+        diagram = mermaid_taint_diagram(
+            list(paths)[:8],
+            list(chains)[:8] if chain_rows_start == 0 or not paths else list(chains)[:8],
+            sink=str(st.get("sink") or ""),
+        )
+        # Prefer diagram first; keep numbered list as accessible detail.
+        parts = [note]
+        if diagram:
+            parts.append(diagram)
+            parts.append("<details>\n<summary>Path list</summary>\n\n")
+            parts.append("\n".join(rows))
+            parts.append("\n</details>\n")
+        else:
+            parts.append("\n".join(rows) + "\n")
+        return "".join(parts)
+
+    phases = analyze.get("phases") or []
+    exploit = analyze.get("exploitability") or ""
+    if "deps_check" in phases and exploit in ("not_affected", "not_exploitable") and len(phases) <= 2:
+        return (
+            "_No taint paths — `vuln analyze` stopped after `deps_check` "
+            f"(`{exploit}`). Plan deep-look should use **main** (vulnerable "
+            "coordinate); if this still appears, OSV may lack sinks or the "
+            "baseline checkout was already on the remediated version._\n"
+        )
+    return (
+        "_No taint/reachability paths returned by `rgctl vuln analyze` "
+        "(advisory may lack sink symbols, analyze early-exited, or OSV was unavailable)._\n"
+    )
 
 
 def main() -> int:
@@ -77,6 +294,7 @@ def main() -> int:
     ap.add_argument("--triage", default="")
     ap.add_argument("--deps", default="")
     ap.add_argument("--blast", default="")
+    ap.add_argument("--mr-report", default="")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -86,6 +304,7 @@ def main() -> int:
     triage = _load(args.triage) if args.triage else {}
     deps = _load(args.deps) if args.deps else {}
     blast = _load(args.blast) if args.blast else {}
+    mr_report = _load(args.mr_report) if args.mr_report else {}
 
     path = b.get("project_path") or ""
     mr = b.get("mr_iid")
@@ -125,6 +344,13 @@ def main() -> int:
         )
 
     sites = extract_call_sites(analyze, test_failures)
+    if not sites:
+        # Surface advisory sinks from triage even when analyze early-exited.
+        for pkg in triage.get("packages") or []:
+            for method in pkg.get("affected_methods") or []:
+                sites.append(f"| _(advisory sink)_ |  | `{method}` |")
+                if len(sites) >= 8:
+                    break
     sites_md = (
         "| File | Line | Sink / note |\n|---|---|---|\n" + "\n".join(sites)
         if sites
@@ -143,6 +369,10 @@ def main() -> int:
         )
 
     blast_score = blast.get("summary") or blast.get("score") or blast.get("blast_radius") or ""
+    if not blast_score and isinstance(blast.get("metrics"), dict):
+        m = blast["metrics"]
+        if m.get("score") is not None:
+            blast_score = f"score={m.get('score')}; callers={m.get('direct_callers_count')}"
     if isinstance(blast_score, dict):
         blast_score = json.dumps(blast_score)
     wave_md = (
@@ -150,40 +380,234 @@ def main() -> int:
         f"{'yes' if artifact else 'n/a'} | code adapt (pom owned by Renovate) |"
     )
 
+    def format_boundaries(blast_doc: dict) -> str:
+        boundaries = blast_doc.get("boundaries") or []
+        if not boundaries:
+            err = blast_doc.get("error") or blast_doc.get("message") or ""
+            if err:
+                return f"_No boundary labels (`{err}`)._\n"
+            return (
+                "_No `blast-radius --classify-boundary` results. "
+                "Plan will retry when a first-party caller/sink symbol resolves._\n"
+            )
+        target = ""
+        tgt = blast_doc.get("target") if isinstance(blast_doc.get("target"), dict) else {}
+        if tgt.get("canonical_fqn") or tgt.get("symbol"):
+            target = f"_Target `{tgt.get('canonical_fqn') or tgt.get('symbol')}`"
+            if (blast_doc.get("metrics") or {}).get("score") is not None:
+                target += f" — blast score `{blast_doc['metrics']['score']}`"
+            target += "._\n\n"
+        rows = [
+            "| Symbol | Kind | Rule | File |",
+            "|---|---|---|---|",
+        ]
+        for b in boundaries[:16]:
+            if not isinstance(b, dict):
+                continue
+            qn = b.get("qualified_name") or b.get("name") or "?"
+            kind = b.get("kind") or "?"
+            rule = b.get("rule_id") or "—"
+            file = b.get("file") or ""
+            # shorten absolute sandbox paths
+            if "/src/" in file:
+                file = "src/" + file.split("/src/", 1)[1]
+            rows.append(f"| `{qn}` | `{kind}` | `{rule}` | `{file}` |")
+        # Kind tallies for a quick read
+        kinds: dict[str, int] = {}
+        for b in boundaries:
+            if isinstance(b, dict):
+                k = str(b.get("kind") or "?")
+                kinds[k] = kinds.get(k, 0) + 1
+        tally = ", ".join(f"`{k}`×{n}" for k, n in sorted(kinds.items()))
+        return target + "\n".join(rows) + f"\n\nKind mix: {tally}.\n"
+
+    boundaries_md = format_boundaries(blast)
+
     failures_md = "\n".join(fmt_failure(tf) for tf in test_failures) or (
         "_No surefire/failsafe failure details were attached to the bundle._\n"
     )
 
+    def _class_from_fqn(fqn: str) -> str:
+        s = (fqn or "").strip()
+        s = re.sub(r"\s*\([^)]*\)\s*$", "", s)
+        if not s:
+            return ""
+        # com.acme...Foo.bar → Foo ; Foo.java:31 stack → Foo
+        if ".java:" in s:
+            s = s.split("(")[-1] if "(" in s else s
+            s = s.split(".java:")[0].split(".")[-1]
+            return s
+        parts = s.split(".")
+        if len(parts) >= 2 and parts[-1] and parts[-1][0].islower():
+            return parts[-2]  # method → enclosing class
+        return parts[-1]
+
+    def planned_class_changes(
+        analyze_doc: dict,
+        blast_doc: dict,
+        failures: list,
+        dep_coord: str,
+    ) -> str:
+        """Short class-level change plan derived from deep-look evidence."""
+        st = _sink_taint(analyze_doc)
+        sink = st.get("sink") or ""
+        sink_short = _short_symbol(str(sink)) if sink else "affected sink"
+        # class → summary
+        plans: dict[str, str] = {}
+
+        def note(cls: str, summary: str) -> None:
+            cls = (cls or "").strip()
+            if not cls or cls in ("?", "stack frame"):
+                return
+            # Prefer the more specific summary if we already have a generic one
+            if cls not in plans or len(summary) > len(plans[cls]):
+                plans[cls] = summary
+
+        for site in st.get("call_sites") or []:
+            if not isinstance(site, dict):
+                continue
+            cls = _class_from_fqn(str(site.get("caller") or ""))
+            tgt = site.get("target_method") or sink_short
+            if cls.endswith("IT") or cls.endswith("Test"):
+                note(
+                    cls,
+                    f"Update assertions for `{_short_symbol(str(tgt))}` so "
+                    "pathological / boundary inputs expect the remediated rejection "
+                    "(or a safe wrapper result), not unconstrained parse success.",
+                )
+            else:
+                note(
+                    cls,
+                    f"Guard or wrap the call into `{_short_symbol(str(tgt))}` "
+                    f"(depth/size limits, catch `{dep_coord}` hard-stop, return a "
+                    "controlled error) so untrusted input cannot crash the flow.",
+                )
+
+        for caller in st.get("sink_callers") or analyze_doc.get("affected_method_callers") or []:
+            if isinstance(caller, str):
+                cls = _class_from_fqn(caller)
+                if cls.endswith("IT") or cls.endswith("Test"):
+                    note(
+                        cls,
+                        f"Align tests with remediated `{sink_short}` behaviour on "
+                        "oversized / deeply nested payloads.",
+                    )
+                else:
+                    note(
+                        cls,
+                        f"Add a boundary check before `{sink_short}` and fail closed "
+                        "on input that the Lightwell build rejects.",
+                    )
+
+        for b in blast_doc.get("boundaries") or []:
+            if not isinstance(b, dict):
+                continue
+            cls = _class_from_fqn(str(b.get("qualified_name") or b.get("name") or ""))
+            kind = str(b.get("kind") or "")
+            if kind == "TEST" or cls.endswith("IT") or cls.endswith("Test"):
+                note(
+                    cls,
+                    "Flip stress / compliance tests to expect rejection (or a handled "
+                    f"error) after the `{dep_coord}` behavioural change; keep realistic "
+                    "payloads green.",
+                )
+            elif kind in ("REST_ENDPOINT", "HTTP", "SERVLET", "MESSAGING", "EXTERNAL"):
+                note(
+                    cls,
+                    f"Entrypoint `{kind}`: validate or bound request payloads before they "
+                    f"reach `{sink_short}`; map library hard-stops to a client-safe response.",
+                )
+            elif kind == "INTERNAL":
+                note(
+                    cls,
+                    f"Internal caller: encapsulate `{sink_short}` behind a safe helper "
+                    "and propagate a typed failure instead of an unchecked parse blow-up.",
+                )
+
+        for tf in failures:
+            cls = _class_from_fqn(str(tf.get("classname") or ""))
+            name = tf.get("name") or "failing test"
+            msg = (tf.get("message") or "").lower()
+            if "nesting" in msg or "depth" in msg or "jsonexception" in msg:
+                note(
+                    cls,
+                    f"`{name}`: change the expectation to match the nesting-depth "
+                    "hard-stop (assert throw / handled error on pathological input).",
+                )
+            else:
+                note(
+                    cls,
+                    f"`{name}`: adjust the test for the remediated `{dep_coord}` behaviour.",
+                )
+
+        if not plans:
+            return (
+                "_No class-level change plan yet — deep-look did not resolve call sites. "
+                "Apply will refine after `rgctl` callers/taint._\n"
+            )
+
+        rows = ["| Class | Planned change |", "|---|---|"]
+        # Stable order: main before test
+        def sort_key(item: tuple[str, str]) -> tuple[int, str]:
+            cls, _ = item
+            if cls.endswith("IT") or cls.endswith("Test"):
+                return (1, cls)
+            return (0, cls)
+
+        for cls, summary in sorted(plans.items(), key=sort_key)[:10]:
+            rows.append(f"| `{cls}` | {summary} |")
+        return "\n".join(rows) + "\n"
+
+    patch_plan_md = planned_class_changes(analyze, blast, test_failures, coord)
+
+    def format_mr_report(doc: dict) -> str:
+        if not doc or not (doc.get("already_fixed") or doc.get("mr") or doc.get("dependency")):
+            return (
+                "_No MR already-fixed report "
+                "(missing MR iid, clone, or stock analysis on the Renovate head)._\n"
+            )
+        d = doc.get("dependency") or {}
+        main_v = d.get("main_version") or previous or "—"
+        mr_v = d.get("mr_version") or version or "—"
+        files = doc.get("files_touched") or []
+        file_md = (
+            ", ".join(f"`{f}`" for f in files[:16]) + ("…" if len(files) > 16 else "")
+            if files
+            else "_none detected_"
+        )
+        already = doc.get("already_fixed") or []
+        still = doc.get("still_open") or []
+        already_md = "\n".join(f"- {x}" for x in already) if already else "- _(none)_"
+        still_md = "\n".join(f"- {x}" for x in still) if still else "- _(none)_"
+        mr_ex = (doc.get("mr") or {}).get("exploitability") or "n/a"
+        main_ex = (doc.get("main") or {}).get("exploitability") or exploitability or "n/a"
+        return (
+            f"Deep-look for the **plan** used **main** (`{d.get('coord_main') or main_v}` → "
+            f"exploitability `{main_ex}`). A second pass on **MR !{doc.get('mr_iid') or mr}** "
+            f"used stock OSV (no reachability rewrite) so we can see what Renovate already closed.\n\n"
+            f"| | Version | Exploitability (that tree) |\n|---|---|---|\n"
+            f"| main (plan baseline) | `{main_v}` | `{main_ex}` |\n"
+            f"| MR head | `{mr_v}` | `{mr_ex}` |\n\n"
+            f"**Files touched on the MR:** {file_md}\n\n"
+            f"**Already addressed by the MR**\n\n{already_md}\n\n"
+            f"**Still open (for `/approve-plan`)**\n\n{still_md}\n"
+        )
+
+    mr_report_md = format_mr_report(mr_report)
+
     tasks = [
-        "1. Confirm remIQ verdict / taint paths above against the bumped dependency "
-        f"(`{coord}`) using `rgctl` — **never edit `pom.xml`**.",
-        "2. Adapt application code under `src/main/` for each reachable call site "
-        "(boundary checks / safer APIs as required by the advisory behaviour).",
-        "3. Augment or add tests under `src/test/` that exercise the patched path "
-        "(assert the unsafe behaviour is mitigated).",
-        "4. Document the approach in `REMEDIATION.md`.",
-        "5. Run `mvn verify` until green, then push onto Renovate MR "
+        "1. Confirm remIQ verdict / taint / boundaries above against the **main** "
+        f"baseline and the bumped dependency (`{coord}`) — **never edit `pom.xml`**.",
+        "2. Apply the class changes summarized in the table "
+        "(production callers first, then tests).",
+        "3. Document the approach in `REMEDIATION.md`.",
+        "4. Run `mvn verify` until green, then push onto Renovate MR "
         f"!{mr} (one MR — do **not** open a second MR).",
     ]
-    # Prefer concrete file:line tasks when analyze gave call sites
-    concrete = []
-    for item in (analyze.get("call_sites") or [])[:5]:
-        if isinstance(item, dict) and (item.get("file") or item.get("path")):
-            concrete.append(
-                f"- `{item.get('file') or item.get('path')}:{item.get('line') or '?'}` — "
-                f"mitigate `{item.get('sink') or item.get('symbol') or 'sink'}`"
-            )
-    if concrete:
-        tasks.insert(2, "3. Priority call sites from analysis:\n" + "\n".join(concrete))
-        # renumber trailing roughly
-        tasks[3] = "4. Document the approach in `REMEDIATION.md`."
-        tasks[4] = (
-            "5. Run `mvn verify` until green, then push onto Renovate MR "
-            f"!{mr} (one MR — do **not** open a second MR)."
-        )
 
     osv_note = meta.get("source") or "unavailable"
     osv_path = meta.get("osv_path") or ""
+    baseline = b.get("_plan_baseline") or (mr_report.get("baseline") if mr_report else "") or "main"
 
     body = f"""## remIQ / Lightwell Adapt Plan
 
@@ -191,7 +615,8 @@ def main() -> int:
 **Repository:** `{path}`  
 **Merge request:** !{mr}  
 **PipelineRun:** `{run}`  
-**Dependency:** `{coord}` (previous `{previous or '—'}`)  
+**Deep-look baseline:** `{baseline}` (plan body); MR head used only for the already-fixed report  
+**Dependency:** `{coord}` (previous / main `{previous or '—'}`)  
 **Advisory / CVE:** `{osv_id}` / `{cve or '—'}`  
 **OSV source:** `{osv_note}`{f' (`{osv_path}`)' if osv_path else ''}  
 **Analysis date:** {when}  
@@ -203,14 +628,20 @@ def main() -> int:
 
 | Field | Value |
 |---|---|
-| Exploitability | `{exploitability}` |
+| Exploitability (main) | `{exploitability}` |
 | Justification | {justification} |
 | Affected dependency | `{coord}` |
 | Failing checks | {fail_checks} |
 | Exact failing tests | {len(test_failures)} |
 | Phases reached | `{analyze.get('phases') or triage.get('phases') or 'n/a'}` |
 
-> CI failed after the Renovate bump. remIQ ran a deep-look (OSV + reachability / blast / communities) before any code change. **pom.xml stays Renovate-owned.**
+> CI failed after the Renovate bump. remIQ deep-look for this plan runs on **main** (vulnerable tree) so taint / boundaries reflect real reachability. **pom.xml stays Renovate-owned.**
+
+---
+
+## What the Renovate MR already fixed
+
+{mr_report_md}
 
 ---
 
@@ -228,7 +659,17 @@ def main() -> int:
 
 ## Taint / reachability paths
 
+These edges show which first-party code can reach the vulnerable sink on **main**, and how many call hops that path takes.
+
 {extract_taint_paths(analyze)}
+
+---
+
+## Attack boundaries
+
+Each caller is labeled by how it faces the outside world (for example `TEST`, `INTERNAL`, or an HTTP/messaging entrypoint) so you can tell whether the sink is only hit from tests or from a real attack surface.
+
+{boundaries_md}
 
 ---
 
@@ -249,6 +690,10 @@ Ordering rationale: adapt first-party call sites for this bumped coordinate; do 
 ---
 
 ## OpenSpec patch plan
+
+What we intend to change (class-level, not a line-by-line diff) — derived from the **main** deep-look:
+
+{patch_plan_md}
 
 **Tasks:**
 
@@ -281,7 +726,7 @@ Approve **only on this issue** (the Renovate MR only links here):
 <details><summary>Failure bundle</summary>
 
 ```json
-{json.dumps(b, indent=2)}
+{json.dumps({k: v for k, v in b.items() if not str(k).startswith('_')}, indent=2)}
 ```
 
 </details>

@@ -2,8 +2,8 @@
 # Ephemeral Agent Sandbox runner for adapt-plan.
 #
 # Modes (ADAPT_PLAN_MODE):
-#   plan   — deep-look: clone MR, fetch OSV from TPA, rgctl classify/blast/taint,
-#            remIQ-shaped GitLab issue (no code changes / no pom edits).
+#   plan   — deep-look on default branch (main): TPA OSV + rgctl classify/blast/taint
+#            → remIQ issue; plus stock analysis on Renovate MR head → "already fixed" report.
 #   apply  — LLM implements the issue plan on the Renovate MR branch (after /approve-plan).
 #   tweak  — LLM revises from COMMENT_BODY, then implements on that same MR (/tweak-plan).
 #
@@ -63,9 +63,9 @@ BUNDLE="$WRITABLE_BUNDLE"
 
 cd "$ROOT"
 
-# ---------- MODE=plan: remIQ deep-look (OSV/TPA + rgctl), then issue ----------
+# ---------- MODE=plan: remIQ deep-look on main + MR already-fixed report ----------
 if [ "$MODE" = "plan" ]; then
-  echo "STAGE plan: remIQ deep-look (clone → TPA OSV → rgctl classify/blast/taint → issue)"
+  echo "STAGE plan: remIQ deep-look (main baseline → TPA OSV → rgctl; MR stock report → issue)"
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("project_path") or "")' "$BUNDLE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("mr_iid") or 0)' "$BUNDLE")
   MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1],encoding="utf-8")); print(b.get("marker") or "")' "$BUNDLE")
@@ -73,17 +73,18 @@ if [ "$MODE" = "plan" ]; then
   GITLAB_PAT="${GITLAB_PAT:-${GITLAB_TOKEN:-}}"
   WORK_DIR="${HOME}/work"
   ANALYSIS_DIR="${HOME}/remiq-analysis"
-  mkdir -p "$ANALYSIS_DIR"
+  ANALYSIS_MAIN="${ANALYSIS_DIR}/main"
+  ANALYSIS_MR="${ANALYSIS_DIR}/mr"
+  MR_REPORT="${ANALYSIS_DIR}/mr-report.json"
+  mkdir -p "$ANALYSIS_MAIN" "$ANALYSIS_MR"
   OSV_OUT="${ANALYSIS_DIR}/advisory.json"
   META_OUT="${ANALYSIS_DIR}/tpa-meta.json"
-  : > "$ANALYSIS_DIR/analyze.json"
-  : > "$ANALYSIS_DIR/triage.json"
-  : > "$ANALYSIS_DIR/deps.json"
-  : > "$ANALYSIS_DIR/blast.json"
+  echo '{}' > "$MR_REPORT"
   echo '{}' > "$META_OUT"
+  : > "$OSV_OUT"
 
   if [ -n "$PROJECT_PATH" ] && [ -n "$GITLAB_URL" ] && [ -n "$GITLAB_PAT" ]; then
-    echo "STAGE plan: clone ${PROJECT_PATH} (MR !${MR_IID_PLAN})"
+    echo "STAGE plan: clone ${PROJECT_PATH} default branch (main baseline; MR !${MR_IID_PLAN})"
     rm -rf "$WORK_DIR"
     mkdir -p "$WORK_DIR"
     CLONE_URL=$(GITLAB_URL="$GITLAB_URL" GITLAB_PAT="$GITLAB_PAT" PROJECT_PATH="$PROJECT_PATH" python3 - <<'PY'
@@ -101,23 +102,19 @@ PY
 )
     GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false clone --depth 50 "$CLONE_URL" "$WORK_DIR" || \
       echo "WARN: clone failed; continuing with bundle-only plan" >&2
-    if [ -d "$WORK_DIR/.git" ] && [ "$MR_IID_PLAN" != "0" ]; then
-      (
-        cd "$WORK_DIR"
-        GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID_PLAN}/head:mr-${MR_IID_PLAN}" || true
-        git checkout "mr-${MR_IID_PLAN}" 2>/dev/null || git checkout -B "mr-${MR_IID_PLAN}" "FETCH_HEAD" 2>/dev/null || true
-      )
-    fi
-    # Enrich bundle dependency from pom if missing
-    BUNDLE="$BUNDLE" WORK_DIR="$WORK_DIR" python3 - <<'PY' || true
-import json, os, re, pathlib
+
+    # Enrich dependency from *main* pom; capture MR pom version without switching baseline yet.
+    BUNDLE="$BUNDLE" WORK_DIR="$WORK_DIR" MR_IID_PLAN="$MR_IID_PLAN" HOME="$HOME" python3 - <<'PY' || true
+import json, os, re, pathlib, subprocess
 bpath = os.environ["BUNDLE"]
 b = json.load(open(bpath, encoding="utf-8"))
-dep = b.get("dependency") or {}
-pom = pathlib.Path(os.environ["WORK_DIR"]) / "pom.xml"
-if pom.is_file() and not dep.get("artifact"):
-    text = pom.read_text(encoding="utf-8", errors="replace")
-    # Prefer org.json if present (ADR-073 junction); else first non-plugin dependency.
+dep = dict(b.get("dependency") or {})
+work = pathlib.Path(os.environ["WORK_DIR"])
+mr_iid = str(os.environ.get("MR_IID_PLAN") or "0")
+home = pathlib.Path(os.environ["HOME"])
+
+def pom_dep(text, prefer_json=True):
+    found = None
     for m in re.finditer(
         r"<dependency>\s*<groupId>([^<]+)</groupId>\s*<artifactId>([^<]+)</artifactId>\s*<version>([^<]+)</version>",
         text,
@@ -126,89 +123,321 @@ if pom.is_file() and not dep.get("artifact"):
         g, a, v = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
         if "plugin" in g:
             continue
-        dep = {"group": g, "artifact": a, "version": v, "previous": dep.get("previous") or ""}
-        if a == "json" and "json" in g:
-            break
-    if dep.get("artifact"):
-        b["dependency"] = dep
-        json.dump(b, open(bpath, "w", encoding="utf-8"), indent=2)
-        print(f"STAGE plan: dependency from pom → {dep.get('group')}:{dep.get('artifact')}:{dep.get('version')}")
-PY
+        cur = {"group": g, "artifact": a, "version": v}
+        if prefer_json and a == "json" and "json" in g:
+            return cur
+        if found is None:
+            found = cur
+    return found
 
-    if [ -d "$WORK_DIR/.git" ] || [ -d "$WORK_DIR" ]; then
-      echo "STAGE plan: rgctl discover . --full"
-      (
-        cd "$WORK_DIR"
-        # Sandbox UID may not own the clone; rgctl --full touches git metadata.
-        git config --global --add safe.directory "$WORK_DIR" 2>/dev/null || true
-        git config --global --add safe.directory '*' 2>/dev/null || true
-        if command -v rgctl >/dev/null 2>&1; then
-          # --full: staged pipeline (snapshot → CFG/Universe/harmonic/taint → semantic)
-          rgctl discover . --full || echo "WARN: rgctl discover --full failed" >&2
-        else
-          echo "WARN: rgctl not on PATH" >&2
-        fi
-      )
-    fi
+main_pom = work / "pom.xml"
+main_dep = pom_dep(main_pom.read_text(encoding="utf-8", errors="replace")) if main_pom.is_file() else None
+mr_dep = None
+files_touched = []
+if (work / ".git").is_dir() and mr_iid not in ("", "0"):
+    env = {**os.environ, "GIT_SSL_NO_VERIFY": "true"}
+    try:
+        subprocess.check_call(
+            ["git", "-c", "http.sslVerify=false", "fetch", "origin", f"merge-requests/{mr_iid}/head:mr-{mr_iid}"],
+            cwd=work,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+    try:
+        pom_text = subprocess.check_output(
+            ["git", "show", f"mr-{mr_iid}:pom.xml"],
+            cwd=work,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        mr_dep = pom_dep(pom_text)
+    except Exception:
+        pass
+    for base in ("origin/HEAD", "HEAD", "origin/main", "main", "origin/v2-main", "v2-main"):
+        try:
+            out = subprocess.check_output(
+                ["git", "diff", "--name-only", f"{base}...mr-{mr_iid}"],
+                cwd=work,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            files_touched = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if files_touched:
+                break
+        except Exception:
+            continue
+
+group = dep.get("group") or (main_dep or {}).get("group") or (mr_dep or {}).get("group") or ""
+artifact = dep.get("artifact") or (main_dep or {}).get("artifact") or (mr_dep or {}).get("artifact") or ""
+main_ver = ""
+mr_ver = ""
+if main_dep and (not artifact or (main_dep.get("artifact") == artifact)):
+    main_ver = main_dep.get("version") or ""
+    if not group:
+        group = main_dep.get("group") or ""
+    if not artifact:
+        artifact = main_dep.get("artifact") or ""
+if mr_dep and (not artifact or (mr_dep.get("artifact") == artifact)):
+    mr_ver = mr_dep.get("version") or ""
+if not mr_ver:
+    mr_ver = dep.get("version") or ""
+if not main_ver:
+    main_ver = dep.get("previous") or ""
+
+dep["group"] = group
+dep["artifact"] = artifact
+dep["previous"] = main_ver or dep.get("previous") or ""
+dep["version"] = mr_ver or dep.get("version") or main_ver or ""
+b["dependency"] = dep
+b["_plan_baseline"] = "main"
+b["_mr_files_touched"] = files_touched
+json.dump(b, open(bpath, "w", encoding="utf-8"), indent=2)
+print(
+    f"STAGE plan: dependency {group}:{artifact} main={main_ver or '—'} mr={mr_ver or '—'} "
+    f"files={len(files_touched)}"
+)
+meta_dir = home / "remiq-analysis"
+meta_dir.mkdir(parents=True, exist_ok=True)
+json.dump(
+    {
+        "main_version": main_ver,
+        "mr_version": mr_ver,
+        "files_touched": files_touched,
+        "group": group,
+        "artifact": artifact,
+    },
+    open(meta_dir / "dep-versions.json", "w", encoding="utf-8"),
+    indent=2,
+)
+PY
 
     DEP_GROUP=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("group") or "")' "$BUNDLE")
     DEP_ARTIFACT=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("artifact") or "")' "$BUNDLE")
-    DEP_VERSION=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("version") or "")' "$BUNDLE")
+    DEP_VERSION_MAIN=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("previous") or "")' "$BUNDLE")
+    DEP_VERSION_MR=$(python3 -c 'import json,sys; d=(json.load(open(sys.argv[1],encoding="utf-8")).get("dependency") or {}); print(d.get("version") or "")' "$BUNDLE")
     CVE_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("cve_id") or "")' "$BUNDLE")
 
     echo "STAGE plan: fetch OSV from TPA (best-effort)"
     DEPENDENCY_GROUP="$DEP_GROUP" DEPENDENCY_ARTIFACT="$DEP_ARTIFACT" \
-      DEPENDENCY_VERSION="$DEP_VERSION" CVE_ID="$CVE_ID" \
+      DEPENDENCY_VERSION="${DEP_VERSION_MR:-$DEP_VERSION_MAIN}" CVE_ID="$CVE_ID" \
       python3 "$ROOT/scripts/tpa_fetch_osv.py" \
         --osv-out "$OSV_OUT" --meta-out "$META_OUT" \
         --group "$DEP_GROUP" --artifact "$DEP_ARTIFACT" \
-        --version "$DEP_VERSION" --cve "$CVE_ID" || true
+        --version "${DEP_VERSION_MR:-$DEP_VERSION_MAIN}" --cve "$CVE_ID" || true
 
-    if [ -d "$WORK_DIR" ] && command -v rgctl >/dev/null 2>&1; then
-      (
-        cd "$WORK_DIR"
-        mkdir -p .rgctl/osv
-        if [ -s "$OSV_OUT" ]; then
-          cp "$OSV_OUT" ".rgctl/osv/$(basename "$OSV_OUT")"
-          OSV_REL=".rgctl/osv/$(basename "$OSV_OUT")"
-          echo "STAGE plan: rgctl vuln triage / deps check / analyze (taint)"
-          rgctl -f json vuln triage --osv "$OSV_REL" > "$ANALYSIS_DIR/triage.json" 2>"$ANALYSIS_DIR/triage.err" || true
-          rgctl -f json deps check --osv "$OSV_REL" > "$ANALYSIS_DIR/deps.json" 2>"$ANALYSIS_DIR/deps.err" || true
-          rgctl -f json vuln analyze --osv "$OSV_REL" --with-cfg --with-taint --strict-reachability \
-            > "$ANALYSIS_DIR/analyze.json" 2>"$ANALYSIS_DIR/analyze.err" || \
-          rgctl -f json vuln analyze --osv "$OSV_REL" --strict-reachability \
-            > "$ANALYSIS_DIR/analyze.json" 2>"$ANALYSIS_DIR/analyze.err" || true
-        else
-          echo "STAGE plan: no TPA OSV — trying rgctl vuln fetch for landscape"
-          rgctl -f json vuln fetch > "$ANALYSIS_DIR/vuln-fetch.json" 2>"$ANALYSIS_DIR/vuln-fetch.err" || true
-        fi
-        if [ -n "$DEP_ARTIFACT" ]; then
-          SYM=$(rgctl -f json find "${DEP_ARTIFACT}*" --type class 2>/dev/null | python3 -c 'import sys,json
-try:
-  d=json.load(sys.stdin)
-  items=d if isinstance(d,list) else (d.get("items") or d.get("results") or [])
-  print((items[0].get("name") or items[0].get("symbol") or "") if items else "")
-except Exception:
-  print("")' || true)
-          if [ -n "$SYM" ]; then
-            echo "STAGE plan: blast-radius ${SYM}"
-            rgctl -f json blast-radius "$SYM" --depth 2 --summary \
-              > "$ANALYSIS_DIR/blast.json" 2>"$ANALYSIS_DIR/blast.err" || true
+    if [ -d "$WORK_DIR" ]; then
+      echo "STAGE plan: deep-look on main (reachability rewrite enabled)"
+      WORK_DIR="$WORK_DIR" \
+        ANALYSIS_DIR="$ANALYSIS_MAIN" \
+        OSV_SRC="$OSV_OUT" \
+        DEP_ARTIFACT="$DEP_ARTIFACT" \
+        DEP_VERSION="$DEP_VERSION_MAIN" \
+        REWRITE_REACHABILITY=1 \
+        LABEL="plan-main" \
+        sh "$ROOT/scripts/remiq_deep_look.sh" || echo "WARN: main deep-look failed" >&2
+
+      if [ -d "$WORK_DIR/.git" ] && [ "$MR_IID_PLAN" != "0" ]; then
+        echo "STAGE plan: checkout MR !${MR_IID_PLAN} for already-fixed report"
+        (
+          cd "$WORK_DIR"
+          if git rev-parse --verify "mr-${MR_IID_PLAN}" >/dev/null 2>&1; then
+            git checkout "mr-${MR_IID_PLAN}" 2>/dev/null || true
+          else
+            GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false fetch origin "merge-requests/${MR_IID_PLAN}/head:mr-${MR_IID_PLAN}" || true
+            git checkout "mr-${MR_IID_PLAN}" 2>/dev/null || git checkout -B "mr-${MR_IID_PLAN}" "FETCH_HEAD" 2>/dev/null || true
           fi
-        fi
-      )
+        )
+        echo "STAGE plan: deep-look on MR head (stock OSV — no reachability rewrite)"
+        WORK_DIR="$WORK_DIR" \
+          ANALYSIS_DIR="$ANALYSIS_MR" \
+          OSV_SRC="$OSV_OUT" \
+          DEP_ARTIFACT="$DEP_ARTIFACT" \
+          DEP_VERSION="$DEP_VERSION_MR" \
+          REWRITE_REACHABILITY=0 \
+          LABEL="plan-mr" \
+          sh "$ROOT/scripts/remiq_deep_look.sh" || echo "WARN: MR deep-look failed" >&2
+      else
+        echo "STAGE plan: no MR iid — skip MR already-fixed report"
+      fi
+
+      ANALYSIS_DIR="$ANALYSIS_DIR" ANALYSIS_MAIN="$ANALYSIS_MAIN" ANALYSIS_MR="$ANALYSIS_MR" \
+        MR_REPORT="$MR_REPORT" BUNDLE="$BUNDLE" MR_IID_PLAN="$MR_IID_PLAN" python3 - <<'PY' || true
+import json, os, pathlib
+analysis = pathlib.Path(os.environ["ANALYSIS_DIR"])
+main_d = pathlib.Path(os.environ["ANALYSIS_MAIN"])
+mr_d = pathlib.Path(os.environ["ANALYSIS_MR"])
+b = json.load(open(os.environ["BUNDLE"], encoding="utf-8"))
+dep = b.get("dependency") or {}
+vers = {}
+vp = analysis / "dep-versions.json"
+if vp.is_file():
+    try:
+        vers = json.loads(vp.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        vers = {}
+
+def load(p):
+    try:
+        return json.loads(pathlib.Path(p).read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return {}
+
+main_a, mr_a = load(main_d / "analyze.json"), load(mr_d / "analyze.json")
+main_deps, mr_deps = load(main_d / "deps.json"), load(mr_d / "deps.json")
+main_ver = vers.get("main_version") or dep.get("previous") or ""
+mr_ver = vers.get("mr_version") or dep.get("version") or ""
+group = vers.get("group") or dep.get("group") or ""
+artifact = vers.get("artifact") or dep.get("artifact") or ""
+coord_main = f"{group}:{artifact}:{main_ver}" if artifact and main_ver else ""
+coord_mr = f"{group}:{artifact}:{mr_ver}" if artifact and mr_ver else ""
+files = vers.get("files_touched") or b.get("_mr_files_touched") or []
+pom_bump = bool(main_ver and mr_ver and main_ver != mr_ver)
+
+already = []
+still = []
+if pom_bump:
+    already.append(
+        f"Bumped `{group}:{artifact}` `{main_ver}` → `{mr_ver}` in `pom.xml` (Renovate-owned)."
+    )
+elif mr_ver and main_ver and main_ver == mr_ver:
+    already.append(f"pom still at `{coord_mr}` — no version delta vs main.")
+elif files:
+    already.append(
+        "MR touches: " + ", ".join(f"`{f}`" for f in files[:12]) + ("…" if len(files) > 12 else "")
+    )
+
+mr_exploit = (
+    mr_a.get("exploitability")
+    or (mr_a.get("openvex") or {}).get("exploitability")
+    or mr_deps.get("verdict")
+    or ""
+)
+main_exploit = (
+    main_a.get("exploitability")
+    or (main_a.get("openvex") or {}).get("exploitability")
+    or main_deps.get("verdict")
+    or ""
+)
+if mr_exploit:
+    already.append(
+        f"MR-head `vuln analyze` (stock OSV): exploitability `{mr_exploit}` "
+        f"(phases `{mr_a.get('phases') or mr_deps.get('phases') or 'n/a'}`)."
+    )
+if mr_exploit in ("not_affected", "not_exploitable", "fixed"):
+    already.append(
+        "Coordinate on the MR matches the advisory `fixed` / remediated range — "
+        "dependency bump is done; remaining work is first-party adapt."
+    )
+src_only = [f for f in files if f.startswith("src/") or f.endswith(".java")]
+if not src_only and pom_bump:
+    already.append(
+        "No `src/` changes on the MR yet — plan OpenSpec still applies after `/approve-plan`."
+    )
+elif src_only:
+    already.append(
+        "MR already includes source edits: " + ", ".join(f"`{f}`" for f in src_only[:8])
+    )
+
+if main_exploit and main_exploit not in ("not_affected", "not_exploitable"):
+    still.append(
+        f"On **main** (`{coord_main or main_ver or '—'}`): exploitability `{main_exploit}` — "
+        "see taint / boundaries / OpenSpec below (baseline for the plan)."
+    )
+failing = b.get("failing") or []
+tests = b.get("test_failures") or []
+if failing or tests:
+    still.append(
+        f"CI still red on the Renovate MR ({len(failing)} failing check(s), "
+        f"{len(tests)} surefire/failsafe failure(s)) until apply adapts callers/tests."
+    )
+if not still:
+    still.append("Review OpenSpec patch plan; approve on this issue when ready.")
+
+report = {
+    "baseline": "main",
+    "mr_iid": int(os.environ.get("MR_IID_PLAN") or 0) or 0,
+    "dependency": {
+        "group": group,
+        "artifact": artifact,
+        "main_version": main_ver,
+        "mr_version": mr_ver,
+        "coord_main": coord_main,
+        "coord_mr": coord_mr,
+    },
+    "pom_changed": pom_bump,
+    "files_touched": files,
+    "main": {
+        "exploitability": main_exploit,
+        "phases": main_a.get("phases") or main_deps.get("phases"),
+    },
+    "mr": {
+        "exploitability": mr_exploit,
+        "phases": mr_a.get("phases") or mr_deps.get("phases"),
+        "deps_verdict": mr_deps.get("verdict") or mr_deps.get("status") or "",
+    },
+    "already_fixed": already,
+    "still_open": still,
+}
+json.dump(report, open(os.environ["MR_REPORT"], "w", encoding="utf-8"), indent=2)
+print(
+    f"STAGE plan: mr-report pom_changed={pom_bump} "
+    f"main={main_exploit or 'n/a'} mr={mr_exploit or 'n/a'} "
+    f"already={len(already)} still={len(still)}"
+)
+PY
     fi
   else
     echo "WARN: missing PROJECT_PATH/GITLAB_URL/PAT — bundle-only plan (no clone/OSV)" >&2
   fi
 
-  # Ensure analysis JSON files are valid objects for the body builder
+  # Prefer main analysis artifacts for the issue body
   for f in analyze triage deps blast; do
-    python3 -c 'import json,sys,pathlib; p=pathlib.Path(sys.argv[1]);
+    if [ -s "$ANALYSIS_MAIN/${f}.json" ]; then
+      cp "$ANALYSIS_MAIN/${f}.json" "$ANALYSIS_DIR/${f}.json"
+    else
+      python3 -c 'import json,sys,pathlib; p=pathlib.Path(sys.argv[1]);
 t=p.read_text(encoding="utf-8").strip() if p.is_file() else "";
 json.dump(json.loads(t) if t.startswith("{") or t.startswith("[") else {}, open(p,"w",encoding="utf-8"))' \
-      "$ANALYSIS_DIR/${f}.json" 2>/dev/null || echo '{}' > "$ANALYSIS_DIR/${f}.json"
+        "$ANALYSIS_DIR/${f}.json" 2>/dev/null || echo '{}' > "$ANALYSIS_DIR/${f}.json"
+    fi
   done
+
+  # Summarize analysis artifacts (helps diagnose empty taint / boundaries).
+  python3 - "$ANALYSIS_DIR" "${MR_REPORT:-$ANALYSIS_DIR/mr-report.json}" <<'PY' || true
+import json, pathlib, sys
+ad = pathlib.Path(sys.argv[1])
+def load(p):
+    try:
+        return json.loads(pathlib.Path(p).read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return {}
+a, t, b = load(ad/"analyze.json"), load(ad/"triage.json"), load(ad/"blast.json")
+st = a.get("sink_taint") if isinstance(a.get("sink_taint"), dict) else {}
+print(
+    "STAGE plan: analysis summary "
+    f"exploit={a.get('exploitability') or 'n/a'} "
+    f"phases={a.get('phases') or t.get('phases') or 'n/a'} "
+    f"paths={len(a.get('paths') or a.get('taint_paths') or st.get('paths') or [])} "
+    f"call_sites={len(st.get('call_sites') or a.get('call_sites') or [])} "
+    f"chains={len(st.get('caller_chains') or [])} "
+    f"sink_callers={len(st.get('sink_callers') or a.get('affected_method_callers') or [])} "
+    f"boundaries={len(b.get('boundaries') or [])} "
+    f"blast={b.get('summary') or 'n/a'}",
+    file=sys.stderr,
+)
+mr = load(sys.argv[2])
+if mr:
+    print(
+        "STAGE plan: mr-report "
+        f"pom_changed={mr.get('pom_changed')} "
+        f"main={((mr.get('main') or {}).get('exploitability'))} "
+        f"mr={((mr.get('mr') or {}).get('exploitability'))}",
+        file=sys.stderr,
+    )
+PY
 
   PLAN_FILE=$(mktemp)
   python3 "$ROOT/scripts/remiq_plan_issue_body.py" \
@@ -218,6 +447,7 @@ json.dump(json.loads(t) if t.startswith("{") or t.startswith("[") else {}, open(
     --triage "$ANALYSIS_DIR/triage.json" \
     --deps "$ANALYSIS_DIR/deps.json" \
     --blast "$ANALYSIS_DIR/blast.json" \
+    --mr-report "${MR_REPORT:-$ANALYSIS_DIR/mr-report.json}" \
     --out "$PLAN_FILE"
   # remiq_plan_issue_body writes PLAN_FILE.meta
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
@@ -298,7 +528,7 @@ Use the **Open in Dev Spaces** control on this MR (or the workspace link in the 
 
 print(f"""## Validation failed — choose how to remediate
 
-Automated checks on this Renovate MR are **not green**. remIQ ran a deep-look (TPA advisory when available, reachability / blast / communities) and opened a plan issue.
+Automated checks on this Renovate MR are **not green**. remIQ deep-looked **main** (reachability plan) and this MR head (what Renovate already fixed — usually the pom bump), then opened a plan issue.
 
 **Plan issue:** [#{iid} — fix(lightwell): adapt for failing checks]({issue_url})
 
@@ -306,7 +536,7 @@ Do **not** approve or merge from this MR comment thread. Pick one path:
 
 ### Option A — Approve the remIQ plan (recommended for the demo)
 
-1. Open the plan issue above and **review** the verdict, taint paths, and OpenSpec tasks.
+1. Open the plan issue above and **review** the main baseline verdict, MR already-fixed report, taint paths, and OpenSpec tasks.
 2. On **that issue** (not here), comment:
    - `/approve-plan` — remIQ implements the plan and pushes adapts onto **this same MR**
    - `/tweak-plan <instructions>` — revise the plan, then implement on this MR
@@ -459,11 +689,18 @@ if [ "$MR_IID" != "0" ]; then
     git checkout "mr-${MR_IID}" 2>/dev/null || git checkout -B "mr-${MR_IID}" "FETCH_HEAD" 2>/dev/null || true
   )
 fi
+# ADR-088: progress for apply = commits ahead of this SHA, not worktree dirt.
+PRE_APPLY_HEAD="$(cd "$WORK_DIR" && git rev-parse HEAD 2>/dev/null || true)"
+export PRE_APPLY_HEAD
+echo "STAGE prep: pre-apply HEAD ${PRE_APPLY_HEAD:-unknown}"
 echo "STAGE prep: rgctl discover . --full"
 (
   cd "$WORK_DIR"
   git config --global --add safe.directory "$WORK_DIR" 2>/dev/null || true
   git config --global --add safe.directory '*' 2>/dev/null || true
+  # Keep discover artifacts out of porcelain / accidental commits (ADR-088).
+  mkdir -p .git/info
+  grep -qxF '.rgctl/' .git/info/exclude 2>/dev/null || echo '.rgctl/' >> .git/info/exclude
   if command -v rgctl >/dev/null 2>&1; then
     rgctl discover . --full || echo "WARN: rgctl discover --full failed (continuing)" >&2
     rgctl --version || true
@@ -663,14 +900,20 @@ print("busy" if s else "idle")' \
       echo "STAGE agent: idle streak ${IDLE_STREAK}/${NEED_IDLE}"
     fi
     if [ "$IDLE_STREAK" -ge "$NEED_IDLE" ]; then
-      # One nudge if the agent idled without leaving a status note / branch work.
-      if [ "${NUDGED:-0}" -eq 0 ] && [ "$MODE" != "plan" ]; then
+      # ADR-088: progress = commits ahead of pre-apply HEAD (not porcelain;
+      # prep's .rgctl/ made git status look "done" and skipped the nudge).
+      APPLY_COMMITS=0
+      if [ "$MODE" != "plan" ] && [ -n "${PRE_APPLY_HEAD:-}" ]; then
+        APPLY_COMMITS=$(
+          cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null \
+            && git rev-list --count "${PRE_APPLY_HEAD}..HEAD" 2>/dev/null \
+            || echo 0
+        )
+      fi
+      if [ "${NUDGED:-0}" -eq 0 ] && [ "$MODE" != "plan" ] && [ "${APPLY_COMMITS:-0}" -eq 0 ]; then
         NUDGED=1
-        echo "STAGE agent: idle streak met — checking for progress before finish"
-        PROGRESS=$(cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null && git status --porcelain 2>/dev/null | head -5 || true)
-        if [ -z "$PROGRESS" ]; then
-          echo "STAGE agent: no working-tree changes yet — nudging once"
-          NUDGE_JSON=$(ISSUE_IID="$ISSUE_IID" MR_IID="$MR_IID" WORK_DIR="${ADAPT_WORK_DIR:-/tmp/work}" python3 - <<'PY'
+        echo "STAGE agent: idle streak met — no commits ahead of ${PRE_APPLY_HEAD:-?} — nudging once"
+        NUDGE_JSON=$(ISSUE_IID="$ISSUE_IID" MR_IID="$MR_IID" WORK_DIR="${ADAPT_WORK_DIR:-/tmp/work}" python3 - <<'PY'
 import json, os
 iid=os.environ.get("ISSUE_IID","")
 mr=os.environ.get("MR_IID","0")
@@ -685,17 +928,16 @@ text=(
 print(json.dumps({"parts":[{"type":"text","text":text}]}))
 PY
 )
-          curl -sS --max-time 60 $AUTH -o /tmp/nudge.out -w '%{http_code}' -X POST \
-            "${BASE}/session/${SESSION_ID}/prompt_async" \
-            -H 'Content-Type: application/json' \
-            -d "$NUDGE_JSON" || true
-          IDLE_STREAK=0
-          SEEN_BUSY=0
-          sleep 5
-          continue
-        fi
+        curl -sS --max-time 60 $AUTH -o /tmp/nudge.out -w '%{http_code}' -X POST \
+          "${BASE}/session/${SESSION_ID}/prompt_async" \
+          -H 'Content-Type: application/json' \
+          -d "$NUDGE_JSON" || true
+        IDLE_STREAK=0
+        SEEN_BUSY=0
+        sleep 5
+        continue
       fi
-      echo "STAGE agent: session idle"
+      echo "STAGE agent: session idle (commits_ahead=${APPLY_COMMITS:-0})"
       break
     fi
   elif [ "$ELAPSED" -lt 30 ]; then
@@ -705,6 +947,35 @@ PY
   fi
   sleep 5
 done
+
+# ADR-088: apply/tweak must leave at least one commit on the Renovate branch.
+if [ "$MODE" != "plan" ]; then
+  FINAL_AHEAD=0
+  if [ -n "${PRE_APPLY_HEAD:-}" ]; then
+    FINAL_AHEAD=$(
+      cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null \
+        && git rev-list --count "${PRE_APPLY_HEAD}..HEAD" 2>/dev/null \
+        || echo 0
+    )
+  fi
+  if [ "${FINAL_AHEAD:-0}" -eq 0 ]; then
+    echo "ERROR: MODE=${MODE} finished with no commits ahead of pre-apply HEAD ${PRE_APPLY_HEAD:-unknown}" >&2
+    echo "ERROR: agent idled without pushing adapts onto Renovate MR !${MR_IID}" >&2
+    exit 8
+  fi
+  # Best-effort: ensure local commits are on the remote MR branch.
+  (
+    cd "${ADAPT_WORK_DIR:-/tmp/work}" 2>/dev/null || exit 0
+    BR="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [ -n "$BR" ] && [ "$BR" != "HEAD" ]; then
+      echo "STAGE finish: git push origin HEAD:${BR}"
+      GIT_SSL_NO_VERIFY=true git -c http.sslVerify=false push origin "HEAD:${BR}" \
+        || echo "WARN: git push failed — agent may already have pushed" >&2
+    fi
+  )
+  echo "STAGE complete: adapt-plan mode=${MODE} finished (commits_ahead=${FINAL_AHEAD})"
+  exit 0
+fi
 
 echo "STAGE complete: adapt-plan mode=${MODE} finished"
 exit 0

@@ -657,13 +657,27 @@ def cmd_issue_create(args: argparse.Namespace) -> None:
         for issue in found or []:
             body = issue.get("description") or ""
             if marker in body:
+                # Re-plan must refresh the body (deep-look on main / MR report).
+                if marker not in description:
+                    description = description.rstrip() + f"\n\n<!-- {marker} -->\n"
+                update_body: dict[str, Any] = {
+                    "title": args.title,
+                    "description": description,
+                }
+                labels = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
+                if labels:
+                    update_body["labels"] = ",".join(labels)
+                updated = api_or_die(
+                    "PUT", f"/projects/{pid}/issues/{issue.get('iid')}", update_body
+                )
                 out(
                     {
-                        "id": issue.get("id"),
-                        "iid": issue.get("iid"),
-                        "web_url": issue.get("web_url"),
+                        "id": updated.get("id") or issue.get("id"),
+                        "iid": updated.get("iid") or issue.get("iid"),
+                        "web_url": updated.get("web_url") or issue.get("web_url"),
                         "created": False,
                         "idempotent": True,
+                        "updated": True,
                     }
                 )
                 return

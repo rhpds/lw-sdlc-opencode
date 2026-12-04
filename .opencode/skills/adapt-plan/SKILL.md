@@ -25,10 +25,13 @@ Issue body shape: `references/issue-template.md` (aligned with
 
 Runner (no code changes):
 
-1. Clone Renovate MR head; `rgctl discover .`
+1. Clone the **default branch (main)**; `rgctl discover . --full` + remIQ analyze
+   (reachability rewrite so sinks/taint run on the vulnerable tree)
 2. Fetch OSV from TPA when credentials exist (`tpa_fetch_osv.py`); hydrate `.rgctl/osv/`
-3. Run remIQ analysis: `vuln triage` → `deps check` → `vuln analyze --with-cfg --with-taint` → `blast-radius`; TPA SBOM **affected communities**
-4. Write remIQ-shaped issue (verdict, call sites, taint paths, wave plan, communities, exact test failures, OpenSpec tasks that **never** bump the pom)
+3. Second pass: checkout Renovate MR head; stock `vuln analyze` (no rewrite) →
+   **What the Renovate MR already fixed** (usually the `pom.xml` bump)
+4. Write remIQ-shaped issue from the **main** deep-look (verdict, call sites, taint,
+   boundaries, OpenSpec) plus the MR already-fixed report — tasks **never** bump the pom
 5. Comment on the Renovate MR with clear next steps: open the plan issue and
    `/approve-plan` **there**, **or** fix yourself in Dev Spaces and push to this MR
 
@@ -55,7 +58,7 @@ python3 /app/scripts/gitlab_api.py mr-note --path … --mr-iid M --body-file …
 ## rgctl
 
 ```bash
-rgctl discover .
+rgctl discover . --full
 rgctl -f json find --type class --name SwiftMessageParser
 rgctl -f json callers '<symbol>'
 rgctl update
