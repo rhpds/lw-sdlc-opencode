@@ -85,6 +85,26 @@ For each entry in `test_failures[]`:
 
 ---
 
+## OpenVEX
+
+Machine-readable exploitability attestation from remIQ / `rgctl vuln analyze` on
+**main** (OpenVEX 0.2). Attached as `openvex.json` and embedded below.
+
+| Status | Vulnerability | Product | Notes |
+|---|---|---|---|
+| `{status}` | `{CVE/GHSA}` | `pkg:maven/…` | `{justification or status_notes}` |
+
+<details>
+<summary>openvex.json</summary>
+
+```json
+{openvex_document}
+```
+
+</details>
+
+---
+
 ## Remediation wave plan
 
 | Dependency | Exploitability | Blast radius | Direct dep | Fix type |

@@ -440,6 +440,7 @@ if mr:
 PY
 
   PLAN_FILE=$(mktemp)
+  OPENVEX_FILE="${PLAN_FILE}.openvex.json"
   python3 "$ROOT/scripts/remiq_plan_issue_body.py" \
     --bundle "$BUNDLE" \
     --meta "$META_OUT" \
@@ -448,27 +449,41 @@ PY
     --deps "$ANALYSIS_DIR/deps.json" \
     --blast "$ANALYSIS_DIR/blast.json" \
     --mr-report "${MR_REPORT:-$ANALYSIS_DIR/mr-report.json}" \
-    --out "$PLAN_FILE"
-  # remiq_plan_issue_body writes PLAN_FILE.meta
+    --out "$PLAN_FILE" \
+    --openvex-out "$OPENVEX_FILE"
+  # remiq_plan_issue_body writes PLAN_FILE.meta + OpenVEX JSON
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["path"])' "$PLAN_FILE")
   MARKER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta"))["marker"])' "$PLAN_FILE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]+".meta")).get("mr_iid") or 0)' "$PLAN_FILE")
+
+  ATTACH_ARGS=()
+  if [ -s "$OPENVEX_FILE" ]; then
+    # GitLab uploads keep the basename — stage as openvex.json for a clear download name.
+    OPENVEX_NAMED="${HOME}/remiq-analysis/openvex.json"
+    mkdir -p "$(dirname "$OPENVEX_NAMED")"
+    cp "$OPENVEX_FILE" "$OPENVEX_NAMED"
+    ATTACH_ARGS=(--attach "$OPENVEX_NAMED")
+    echo "STAGE plan: OpenVEX document ready ($(wc -c < "$OPENVEX_NAMED" | tr -d ' ') bytes)"
+  else
+    echo "WARN: OpenVEX file missing after plan body build" >&2
+  fi
 
   CREATE_OUT=$(python3 "$API" issue-create \
     --path "$PROJECT_PATH" \
     --title "fix(lightwell): adapt for failing checks" \
     --description-file "$PLAN_FILE" \
     --labels lightwell-adapt-plan,remiq \
-    --marker "$MARKER" 2>&1) || {
+    --marker "$MARKER" \
+    "${ATTACH_ARGS[@]}" 2>&1) || {
       echo "$CREATE_OUT" >&2
       echo "ERROR: issue-create failed" >&2
-      rm -f "$PLAN_FILE" "$PLAN_FILE.meta"
+      rm -f "$PLAN_FILE" "$PLAN_FILE.meta" "$OPENVEX_FILE"
       exit 6
     }
   echo "$CREATE_OUT"
   IID=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"iid\"\s*:\s*(\d+)", sys.stdin.read()); print(m.group(1) if m else "")')
   ISSUE_URL=$(printf '%s' "$CREATE_OUT" | python3 -c 'import sys,re; m=re.search(r"\"web_url\"\s*:\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')
-  rm -f "$PLAN_FILE" "$PLAN_FILE.meta"
+  rm -f "$PLAN_FILE" "$PLAN_FILE.meta" "$OPENVEX_FILE"
   if [ -z "$IID" ]; then
     echo "ERROR: could not parse issue iid from issue-create output" >&2
     exit 6

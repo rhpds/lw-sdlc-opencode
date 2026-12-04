@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pathlib
 import re
 import ssl
 import sys
@@ -154,6 +155,77 @@ def api_or_die(
 ) -> Any:
     try:
         return api(method, path, body, raw=raw)
+    except GitlabHTTPError as e:
+        die(str(e))
+
+
+def api_multipart(
+    path: str,
+    fields: dict[str, str],
+    files: list[tuple[str, str, bytes, str]],
+) -> Any:
+    """POST multipart/form-data. files: list of (field, filename, content, content_type)."""
+    import uuid
+
+    base = env_url()
+    token = env_token()
+    url = f"{base}{path}" if path.startswith("/api/") else f"{base}/api/v4{path}"
+    boundary = f"----LightwellBoundary{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    for field, filename, content, ctype in files:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field}"; '
+                f'filename="{filename}"\r\n'
+                f"Content-Type: {ctype}\r\n\r\n"
+            ).encode("utf-8")
+            + content
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+    headers = {
+        "PRIVATE-TOKEN": token,
+        "Accept": "application/json",
+        "User-Agent": "lw-sdlc-opencode-gitlab-api/1.0",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(body)),
+    }
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    ctx = ssl._create_unverified_context()
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=120) as resp:
+            payload = resp.read()
+            if not payload.strip():
+                return None
+            return json.loads(payload.decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise GitlabHTTPError("POST", path, e.code, err_body) from e
+
+
+def upload_project_file(project_id: int, file_path: str) -> dict:
+    """Upload a file to the project; returns GitLab upload JSON (url, markdown, …)."""
+    p = pathlib.Path(file_path)
+    if not p.is_file():
+        die(f"attach file not found: {file_path}")
+    data = p.read_bytes()
+    ctype = "application/json" if p.suffix.lower() == ".json" else "application/octet-stream"
+    try:
+        return api_multipart(
+            f"/projects/{int(project_id)}/uploads",
+            fields={},
+            files=[("file", p.name, data, ctype)],
+        )
     except GitlabHTTPError as e:
         die(str(e))
 
@@ -644,11 +716,36 @@ def _issue_description_file(args: argparse.Namespace) -> str:
     return args.description or ""
 
 
+def _attach_files_markdown(project_id: int, attach_files: list[str] | None) -> str:
+    """Upload files to the project and return markdown link block for the issue body."""
+    links: list[str] = []
+    for fp in attach_files or []:
+        fp = (fp or "").strip()
+        if not fp:
+            continue
+        uploaded = upload_project_file(project_id, fp)
+        md = (uploaded or {}).get("markdown") or ""
+        url = (uploaded or {}).get("url") or ""
+        name = pathlib.Path(fp).name
+        if md:
+            links.append(f"- {md}")
+        elif url:
+            links.append(f"- [{name}]({url})")
+        else:
+            links.append(f"- `{name}` (upload returned no URL)")
+    if not links:
+        return ""
+    return "\n\n### Attachments\n\n" + "\n".join(links) + "\n"
+
+
 def cmd_issue_create(args: argparse.Namespace) -> None:
     """Create a project issue. Optional --marker makes create idempotent."""
     project = resolve_project(args.path, args.project_id)
     pid = int(project["id"])
     description = _issue_description_file(args)
+    attach = list(getattr(args, "attach", None) or [])
+    if attach:
+        description = description.rstrip() + _attach_files_markdown(pid, attach)
     marker = (args.marker or "").strip()
     if marker:
         # Search open issues for the marker (GitLab search is best-effort).
@@ -1024,7 +1121,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="idempotency string; if found in an open issue body, return that issue",
     )
+    sp.add_argument(
+        "--attach",
+        action="append",
+        default=[],
+        help="file to upload and link in the issue body (repeatable; e.g. openvex.json)",
+    )
     sp.set_defaults(func=cmd_issue_create)
+
+    sp = sub.add_parser("project-upload", help="Upload a file to a project (returns markdown link)")
+    add_project_flags(sp)
+    sp.add_argument("--file", required=True, help="local file path")
+    sp.set_defaults(func=lambda a: out(upload_project_file(resolve_project(a.path, a.project_id)["id"], a.file)))
 
     sp = sub.add_parser("issue-get", help="Get a project issue")
     add_project_flags(sp)

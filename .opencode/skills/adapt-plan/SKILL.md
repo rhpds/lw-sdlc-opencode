@@ -31,7 +31,8 @@ Runner (no code changes):
 3. Second pass: checkout Renovate MR head; stock `vuln analyze` (no rewrite) →
    **What the Renovate MR already fixed** (usually the `pom.xml` bump)
 4. Write remIQ-shaped issue from the **main** deep-look (verdict, call sites, taint,
-   boundaries, OpenSpec) plus the MR already-fixed report — tasks **never** bump the pom
+   boundaries, **OpenVEX**, OpenSpec) plus the MR already-fixed report — tasks
+   **never** bump the pom. Attach `openvex.json` (rgctl / synthesized OpenVEX 0.2).
 5. Comment on the Renovate MR with clear next steps: open the plan issue and
    `/approve-plan` **there**, **or** fix yourself in Dev Spaces and push to this MR
 
@@ -40,6 +41,7 @@ python3 /app/scripts/gitlab_api.py issue-create \
   --path "<project_path>" \
   --title "fix(lightwell): adapt for failing checks" \
   --description-file /tmp/plan.md \
+  --attach /tmp/openvex.json \
   --labels lightwell-adapt-plan,remiq \
   --marker "lightwell-adapt:<project>:<mr-iid>:<key>"
 ```

@@ -34,6 +34,136 @@ def _sink_taint(analyze: dict) -> dict:
     return st if isinstance(st, dict) else {}
 
 
+_OPENVEX_STATUS = {
+    "exploitable": "affected",
+    "affected": "affected",
+    "not_affected": "not_affected",
+    "not_exploitable": "not_affected",
+    "fixed": "fixed",
+    "under_investigation": "under_investigation",
+}
+
+
+def _purl(group: str, artifact: str, version: str) -> str:
+    g = (group or "").strip()
+    a = (artifact or "").strip()
+    v = (version or "").strip()
+    if not a:
+        return ""
+    # Maven PURL: pkg:maven/group/artifact@version
+    if g:
+        return f"pkg:maven/{g}/{a}@{v}" if v else f"pkg:maven/{g}/{a}"
+    return f"pkg:maven/{a}@{v}" if v else f"pkg:maven/{a}"
+
+
+def build_openvex_document(
+    *,
+    analyze: dict,
+    group: str,
+    artifact: str,
+    version: str,
+    cve: str,
+    osv_id: str,
+    exploitability: str,
+    justification: str,
+    when: str,
+    project_path: str = "",
+) -> dict:
+    """Normalize rgctl openvex (or synthesize) into an OpenVEX 0.2.0 document."""
+    raw = analyze.get("openvex") if isinstance(analyze.get("openvex"), dict) else {}
+    # Prefer a full document already returned by rgctl.
+    if isinstance(raw.get("statements"), list) and (
+        raw.get("@context") or raw.get("context") or raw.get("@id")
+    ):
+        doc = dict(raw)
+        if not doc.get("@context"):
+            doc["@context"] = "https://openvex.dev/ns/v0.2.0"
+        if not doc.get("author"):
+            doc["author"] = "remIQ / Lightwell adapt-plan"
+        if not doc.get("timestamp"):
+            doc["timestamp"] = when
+        return doc
+
+    status = _OPENVEX_STATUS.get((exploitability or "").lower(), "under_investigation")
+    vuln_name = (cve or osv_id or "").strip() or "unknown"
+    product_id = _purl(group, artifact, version) or (
+        f"pkg:generic/{project_path}" if project_path else "pkg:generic/unknown"
+    )
+    statements = []
+    for stmt in raw.get("statements") or []:
+        if isinstance(stmt, dict) and (stmt.get("vulnerability") or stmt.get("status")):
+            statements.append(stmt)
+    if not statements:
+        entry: dict = {
+            "vulnerability": {"name": vuln_name},
+            "products": [{"@id": product_id}],
+            "status": status,
+        }
+        # OpenVEX requires justification only for not_affected.
+        if status == "not_affected" and justification:
+            # Map free text into a known enum when possible; else inline as note.
+            known = {
+                "component_not_present",
+                "vulnerable_code_not_present",
+                "vulnerable_code_not_in_execute_path",
+                "vulnerable_code_cannot_be_controlled_by_adversary",
+                "inline_mitigations_already_exist",
+            }
+            jkey = (justification or "").strip().lower().replace(" ", "_")
+            if jkey in known:
+                entry["justification"] = jkey
+            else:
+                entry["justification"] = "vulnerable_code_not_in_execute_path"
+                entry["status_notes"] = justification
+        elif justification:
+            entry["status_notes"] = justification
+        statements.append(entry)
+
+    return {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": f"https://lightwell.local/openvex/{project_path or 'app'}/{vuln_name}",
+        "author": "remIQ / Lightwell adapt-plan (rgctl vuln analyze)",
+        "role": "document creator",
+        "timestamp": when,
+        "version": 1,
+        "tooling": "rgctl + remiq_plan_issue_body",
+        "statements": statements,
+    }
+
+
+def format_openvex_section(doc: dict, attach_note: str = "") -> str:
+    stmts = doc.get("statements") if isinstance(doc.get("statements"), list) else []
+    rows = ["| Status | Vulnerability | Product | Notes |", "|---|---|---|---|"]
+    for s in stmts[:12]:
+        if not isinstance(s, dict):
+            continue
+        vuln = s.get("vulnerability") or {}
+        if isinstance(vuln, dict):
+            vname = vuln.get("name") or vuln.get("@id") or "—"
+        else:
+            vname = str(vuln)
+        products = s.get("products") or []
+        prod = "—"
+        if products and isinstance(products[0], dict):
+            prod = products[0].get("@id") or products[0].get("purl") or "—"
+        elif products and isinstance(products[0], str):
+            prod = products[0]
+        status = s.get("status") or "—"
+        notes = s.get("status_notes") or s.get("justification") or ""
+        rows.append(f"| `{status}` | `{vname}` | `{prod}` | {notes} |")
+    table = "\n".join(rows) if len(rows) > 2 else "_No OpenVEX statements._"
+    attach = f"\n\n{attach_note}\n" if attach_note else "\n"
+    return (
+        "Machine-readable exploitability attestation from remIQ / `rgctl vuln analyze` "
+        "on the **main** baseline (OpenVEX 0.2). Download the attached "
+        "`openvex.json` or use the embedded document below.\n\n"
+        f"{table}{attach}\n"
+        "<details>\n<summary>openvex.json</summary>\n\n"
+        f"```json\n{json.dumps(doc, indent=2)}\n```\n\n"
+        "</details>\n"
+    )
+
+
 def extract_call_sites(analyze: dict, test_failures: list) -> list[str]:
     sites: list[str] = []
     st = _sink_taint(analyze)
@@ -296,6 +426,11 @@ def main() -> int:
     ap.add_argument("--blast", default="")
     ap.add_argument("--mr-report", default="")
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--openvex-out",
+        default="",
+        help="write OpenVEX JSON here (default: <out>.openvex.json)",
+    )
     args = ap.parse_args()
 
     b = _load(args.bundle)
@@ -595,6 +730,24 @@ def main() -> int:
 
     mr_report_md = format_mr_report(mr_report)
 
+    # Prefer main-tree coordinate for the product PURL (vulnerable baseline).
+    openvex_version = previous or version
+    openvex_doc = build_openvex_document(
+        analyze=analyze,
+        group=group,
+        artifact=artifact,
+        version=openvex_version,
+        cve=cve,
+        osv_id=str(osv_id),
+        exploitability=str(exploitability),
+        justification=str(justification),
+        when=str(when),
+        project_path=str(path),
+    )
+    openvex_path = args.openvex_out or (args.out + ".openvex.json")
+    open(openvex_path, "w", encoding="utf-8").write(json.dumps(openvex_doc, indent=2) + "\n")
+    openvex_md = format_openvex_section(openvex_doc)
+
     tasks = [
         "1. Confirm remIQ verdict / taint / boundaries above against the **main** "
         f"baseline and the bumped dependency (`{coord}`) — **never edit `pom.xml`**.",
@@ -703,6 +856,12 @@ Human review gate: this plan is **not applied** until a human comments `/approve
 
 ---
 
+## OpenVEX
+
+{openvex_md}
+
+---
+
 ## Verification commands
 
 ```bash
@@ -737,7 +896,16 @@ Approve **only on this issue** (the Renovate MR only links here):
     body = re.sub(r"\n{4,}", "\n\n\n", body)
     open(args.out, "w", encoding="utf-8").write(body)
     open(args.out + ".meta", "w", encoding="utf-8").write(
-        json.dumps({"path": path, "marker": marker, "mr_iid": mr, "osv_id": osv_id, "cve_id": cve})
+        json.dumps(
+            {
+                "path": path,
+                "marker": marker,
+                "mr_iid": mr,
+                "osv_id": osv_id,
+                "cve_id": cve,
+                "openvex_path": openvex_path,
+            }
+        )
     )
     print(args.out)
     return 0
