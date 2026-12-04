@@ -255,17 +255,67 @@ Do **not** approve on the merge request — approval is issue-only.'
     if [ -z "$ISSUE_URL" ]; then
       ISSUE_URL="#${IID}"
     fi
-    MR_LINK_BODY="## Adapt plan ready for review (remIQ deep-look)
+    # Instructional MR comment: approve on the issue, or fix yourself in Dev Spaces.
+    MR_LINK_BODY=$(
+      ISSUE_IID="$IID" ISSUE_URL="$ISSUE_URL" PROJECT_PATH="$PROJECT_PATH" \
+      MR_IID="$MR_IID_PLAN" API="$API" python3 - <<'PY'
+import importlib.util, os
 
-Automated validation failed on this MR. remIQ fetched advisory context from TPA (when available), classified reachability / blast / communities against the source, and opened a remediation plan:
+api = os.environ.get("API") or "/app/scripts/gitlab_api.py"
+factory_url = lambda *a, **k: ""
+try:
+    spec = importlib.util.spec_from_file_location("gitlab_api", api)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    factory_url = mod.factory_url
+except Exception:
+    pass
 
-**→ [Issue #${IID}: fix(lightwell): adapt for failing checks](${ISSUE_URL})**
+iid = os.environ["ISSUE_IID"]
+issue_url = os.environ["ISSUE_URL"]
+path = os.environ["PROJECT_PATH"]
+ds = factory_url(path, "")
+app = path.strip("/").split("/")[-1] if path else "app"
 
-Please review the plan and approve **on that issue** (comment \`/approve-plan\` or \`/tweak-plan …\` there).
+ds_block = ""
+if ds:
+    ds_block = f"""
+### Option B — Fix it yourself in Dev Spaces
 
-After approval, the remIQ agent will push application/test adapts onto **this same MR** — there will not be a second merge request. \`pom.xml\` stays Renovate-owned."
-    python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID_PLAN" --body "$MR_LINK_BODY" || true
-    echo "STAGE plan: linked issue #${IID} from MR !${MR_IID_PLAN}"
+1. Open the pre-warmed workspace: [Open Acme labs in Dev Spaces]({ds})
+2. Checkout this MR branch under `/projects/{app}`, edit `src/main` / `src/test` (do **not** edit `pom.xml`), and push back to this MR.
+"""
+else:
+    ds_block = """
+### Option B — Fix it yourself in Dev Spaces
+
+Use the **Open in Dev Spaces** control on this MR (or the workspace link in the MR description), checkout this branch, edit `src/main` / `src/test` only (do **not** edit `pom.xml`), and push back here.
+"""
+
+print(f"""## Validation failed — choose how to remediate
+
+Automated checks on this Renovate MR are **not green**. remIQ ran a deep-look (TPA advisory when available, reachability / blast / communities) and opened a plan issue.
+
+**Plan issue:** [#{iid} — fix(lightwell): adapt for failing checks]({issue_url})
+
+Do **not** approve or merge from this MR comment thread. Pick one path:
+
+### Option A — Approve the remIQ plan (recommended for the demo)
+
+1. Open the plan issue above and **review** the verdict, taint paths, and OpenSpec tasks.
+2. On **that issue** (not here), comment:
+   - `/approve-plan` — remIQ implements the plan and pushes adapts onto **this same MR**
+   - `/tweak-plan <instructions>` — revise the plan, then implement on this MR
+3. Wait for adapt commits + a new pipeline on this MR. `pom.xml` stays Renovate-owned.
+{ds_block}
+After either path, merge **this one MR** once validation is green.""")
+PY
+    )
+    MR_NOTE_FILE=$(mktemp)
+    printf '%s\n' "$MR_LINK_BODY" > "$MR_NOTE_FILE"
+    python3 "$API" mr-note --path "$PROJECT_PATH" --mr-iid "$MR_IID_PLAN" --body-file "$MR_NOTE_FILE" || true
+    rm -f "$MR_NOTE_FILE"
+    echo "STAGE plan: commented remediation choices on MR !${MR_IID_PLAN} → issue #${IID}"
   fi
   echo "STAGE complete: MODE=plan issue !${IID} marker=${MARKER}"
   exit 0

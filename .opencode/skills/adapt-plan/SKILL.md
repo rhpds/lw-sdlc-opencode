@@ -29,7 +29,8 @@ Runner (no code changes):
 2. Fetch OSV from TPA when credentials exist (`tpa_fetch_osv.py`); hydrate `.rgctl/osv/`
 3. Run remIQ analysis: `vuln triage` → `deps check` → `vuln analyze --with-cfg --with-taint` → `blast-radius`; TPA SBOM **affected communities**
 4. Write remIQ-shaped issue (verdict, call sites, taint paths, wave plan, communities, exact test failures, OpenSpec tasks that **never** bump the pom)
-5. Comment on the Renovate MR linking to the issue (approve **only on the issue**)
+5. Comment on the Renovate MR with clear next steps: open the plan issue and
+   `/approve-plan` **there**, **or** fix yourself in Dev Spaces and push to this MR
 
 ```bash
 python3 /app/scripts/gitlab_api.py issue-create \
