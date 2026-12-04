@@ -819,7 +819,12 @@ def main() -> int:
 
 ## Exact test failures
 
+<details>
+<summary>{len(test_failures)} failing test(s) — expand for surefire/failsafe details</summary>
+
 {failures_md}
+
+</details>
 
 ---
 

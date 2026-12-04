@@ -54,7 +54,8 @@ report. **Never edit `pom.xml`.** Apply only changes `src/main`, `src/test`,
 
 ## Exact test failures
 
-For each entry in `test_failures[]`:
+<details>
+<summary>{n} failing test(s) — expand for surefire/failsafe details</summary>
 
 ### `{classname}#{name}` ({type})
 
@@ -63,6 +64,8 @@ For each entry in `test_failures[]`:
 
 {stacktrace}
 ```
+
+</details>
 
 ---
 
