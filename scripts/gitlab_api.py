@@ -576,11 +576,12 @@ def cmd_mr_get(args: argparse.Namespace) -> None:
 def cmd_mr_note(args: argparse.Namespace) -> None:
     project = resolve_project(args.path, args.project_id)
     pid = project["id"]
+    body = args.body.replace(r"\n", "\n")
     out(
         api_or_die(
             "POST",
             f"/projects/{pid}/merge_requests/{args.mr_iid}/notes",
-            {"body": args.body},
+            {"body": body},
         )
     )
 
