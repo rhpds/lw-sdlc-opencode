@@ -43,26 +43,15 @@ def env_url() -> str:
 
 
 def factory_url(project_path: str, source_branch: str = "") -> str:
-    """Open the pre-warmed Acme Dev Spaces workspace (ADR-077).
-
-    Che CDE URL for DW in user-{guid}-devspaces.
-    """
+    """Dev Spaces factory URL that opens the app repo on the MR branch."""
     base = (os.environ.get("DEVSPACES_FACTORY_BASE") or "").rstrip("/")
-    name = (os.environ.get("DEVSPACES_WORKSPACE_NAME") or "acme-labs").strip() or "acme-labs"
-    ns = (os.environ.get("DEVSPACES_NS") or "").strip()
-    guid = ""
-    if ns.startswith("user-") and ns.endswith("-devspaces"):
-        guid = ns[len("user-") : -len("-devspaces")]
-    elif ns.startswith("devspaces-") and len(ns) > 10:
-        guid = ns[len("devspaces-") :]
-    if not guid:
-        group = (project_path or "").strip("/").split("/")[0]
-        if group.startswith("acme-") and len(group) > 5:
-            guid = group[5:]
-    if not base or not guid or not name:
+    gitlab_web = (os.environ.get("GITLAB_URL") or "").rstrip("/")
+    if not base or not gitlab_web or not project_path:
         return ""
-    # Che Code port — bare /user/.../<ws>/ does not open the IDE.
-    return f"{base}/user-{guid}/{name}/3100/"
+    url = f"{base}/#{gitlab_web}/{project_path}"
+    if source_branch:
+        url += f"/-/tree/{source_branch}"
+    return url
 
 
 def append_devspaces_factory(description: str, project_path: str, source_branch: str) -> str:
@@ -70,18 +59,13 @@ def append_devspaces_factory(description: str, project_path: str, source_branch:
     url = factory_url(project_path, source_branch)
     if not url:
         return description
-    if "## Open in Dev Spaces" in (description or ""):
+    if "open in Dev Spaces" in (description or ""):
         return description
     app = (project_path or "").strip("/").split("/")[-1] or "benefits-mgmt-app"
     branch = (source_branch or "").strip() or "main"
     block = (
-        "\n\n## Open in Dev Spaces\n\n"
-        f"[Open the pre-warmed Acme workspace]({url})\n\n"
-        "Workspace already has all three Acme apps on `main` (Java/Maven + OpenCode).\n\n"
-        "After it opens, checkout this MR branch:\n\n"
-        "```bash\n"
-        f"cd /projects/{app} && git fetch origin && git checkout {branch}\n"
-        "```\n"
+        "\n\n---\n_To review or edit this change with OpenCode, "
+        f"[open in Dev Spaces]({url})._\n"
     )
     return (description or "").rstrip() + block
 
