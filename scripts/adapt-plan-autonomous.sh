@@ -571,7 +571,7 @@ Do **not** approve on the merge request — approval is issue-only.'
     # Instructional MR comment: approve on the issue, or fix yourself in Dev Spaces.
     MR_LINK_BODY=$(
       ISSUE_IID="$IID" ISSUE_URL="$ISSUE_URL" PROJECT_PATH="$PROJECT_PATH" \
-      MR_IID="$MR_IID_PLAN" API="$API" python3 - <<'PY'
+      MR_IID="$MR_IID_PLAN" API="$API" SOURCE_BRANCH="${MR_SOURCE_BRANCH:-}" python3 - <<'PY'
 import importlib.util, os
 
 api = os.environ.get("API") or "/app/scripts/gitlab_api.py"
