@@ -69,6 +69,19 @@ if [ "$MODE" = "plan" ]; then
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("project_path") or "")' "$BUNDLE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("mr_iid") or 0)' "$BUNDLE")
   MR_SOURCE_BRANCH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("source_branch") or "")' "$BUNDLE")
+  if [ -z "$MR_SOURCE_BRANCH" ] && [ -n "$GITLAB_URL" ] && [ -n "${GITLAB_PAT:-${GITLAB_TOKEN:-}}" ] && [ "$MR_IID_PLAN" != "0" ]; then
+    MR_SOURCE_BRANCH=$(python3 -c "
+import urllib.request,urllib.parse,json,os,ssl
+ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+url=os.environ['GITLAB_URL'].rstrip('/')+'/api/v4'
+proj=urllib.parse.quote(os.environ['PROJECT_PATH'],safe='')
+tok=os.environ.get('GITLAB_PAT') or os.environ.get('GITLAB_TOKEN','')
+req=urllib.request.Request(f'{url}/projects/{proj}/merge_requests/{os.environ[\"MR_IID_PLAN\"]}')
+req.add_header('PRIVATE-TOKEN',tok)
+print(json.loads(urllib.request.urlopen(req,context=ctx,timeout=10).read()).get('source_branch',''))
+" 2>/dev/null || true)
+    [ -n "$MR_SOURCE_BRANCH" ] && echo "STAGE plan: resolved source_branch=${MR_SOURCE_BRANCH} from MR API"
+  fi
   export MR_SOURCE_BRANCH
   MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1],encoding="utf-8")); print(b.get("marker") or "")' "$BUNDLE")
   GITLAB_URL="${GITLAB_URL:-}"
