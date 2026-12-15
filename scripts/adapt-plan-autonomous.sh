@@ -572,7 +572,7 @@ except Exception:
 iid = os.environ["ISSUE_IID"]
 issue_url = os.environ["ISSUE_URL"]
 path = os.environ["PROJECT_PATH"]
-ds = factory_url(path, "")
+ds = factory_url(path, os.environ.get("SOURCE_BRANCH", ""))
 app = path.strip("/").split("/")[-1] if path else "app"
 
 ds_block = ""
@@ -580,14 +580,14 @@ if ds:
     ds_block = f"""
 ### Option B — Fix it yourself in Dev Spaces
 
-1. Open the pre-warmed workspace: [Open Acme labs in Dev Spaces]({ds})
-2. Checkout this MR branch under `/projects/{app}`, edit `src/main` / `src/test` (do **not** edit `pom.xml`), and push back to this MR.
+1. [Open this branch in Dev Spaces]({ds})
+2. Edit `src/main` / `src/test` (do **not** edit `pom.xml`) and push back to this MR.
 """
 else:
     ds_block = """
-### Option B — Fix it yourself in Dev Spaces
+### Option B — Fix it yourself
 
-Use the **Open in Dev Spaces** control on this MR (or the workspace link in the MR description), checkout this branch, edit `src/main` / `src/test` only (do **not** edit `pom.xml`), and push back here.
+Edit `src/main` / `src/test` only (do **not** edit `pom.xml`) and push back to this MR.
 """
 
 print(f"""## Validation failed — choose how to remediate
