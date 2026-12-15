@@ -68,6 +68,8 @@ if [ "$MODE" = "plan" ]; then
   echo "STAGE plan: remIQ deep-look (main baseline → TPA OSV → rgctl; MR stock report → issue)"
   PROJECT_PATH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("project_path") or "")' "$BUNDLE")
   MR_IID_PLAN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("mr_iid") or 0)' "$BUNDLE")
+  MR_SOURCE_BRANCH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("source_branch") or "")' "$BUNDLE")
+  export MR_SOURCE_BRANCH
   MARKER=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1],encoding="utf-8")); print(b.get("marker") or "")' "$BUNDLE")
   GITLAB_URL="${GITLAB_URL:-}"
   GITLAB_PAT="${GITLAB_PAT:-${GITLAB_TOKEN:-}}"
@@ -572,7 +574,7 @@ except Exception:
 iid = os.environ["ISSUE_IID"]
 issue_url = os.environ["ISSUE_URL"]
 path = os.environ["PROJECT_PATH"]
-ds = factory_url(path, os.environ.get("SOURCE_BRANCH", ""))
+ds = factory_url(path, os.environ.get("SOURCE_BRANCH") or os.environ.get("MR_SOURCE_BRANCH", ""))
 app = path.strip("/").split("/")[-1] if path else "app"
 
 ds_block = ""
